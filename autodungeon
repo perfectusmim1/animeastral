@@ -23,6 +23,7 @@ local VirtualInputManager = game:GetService("VirtualInputManager")
 local GuiService = game:GetService("GuiService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
 local CoreGui = game:GetService("CoreGui")
 local LocalPlayer = Players.LocalPlayer
 
@@ -86,6 +87,8 @@ local CROW_HISTORY_FILE = "CrowHopHistory.json"
 local CROW_COOLDOWN_TIME = 1800
 local COMMANDMENT_HISTORY_FILE = "CommandmentHopHistory.json"
 local COMMANDMENT_COOLDOWN_TIME = 1800
+local POCHITA_HISTORY_FILE = "PochitaHopHistory.json"
+local POCHITA_COOLDOWN_TIME = 1800
 
 -- ================================================================
 --  [03] SERVER HOP
@@ -188,89 +191,197 @@ function commandmentServerHop(statusCallback)
     genericServerHop(COMMANDMENT_HISTORY_FILE, COMMANDMENT_COOLDOWN_TIME, statusCallback)
 end
 
+function pochitaServerHop(statusCallback)
+    genericServerHop(POCHITA_HISTORY_FILE, POCHITA_COOLDOWN_TIME, statusCallback)
+end
+
 -- ================================================================
 --  [04] COLLECTOR CORE
 -- ================================================================
 
 function genericCollectItem(itemObject, promptName)
-    local dbg = "[Collector:" .. tostring(promptName) .. "] "
     if not itemObject or not itemObject.Parent then return false end
 
     local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
     local rootPart = char and char:FindFirstChild("HumanoidRootPart")
     if not rootPart then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+
+    local function getObjectCFrame()
+        local prompt = itemObject:FindFirstChild(promptName, true)
+            or itemObject:FindFirstChildWhichIsA("ProximityPrompt", true)
+        local pp = prompt and prompt.Parent
+        if pp and pp:IsA("BasePart") then
+            return pp.CFrame
+        elseif itemObject:IsA("Model") then
+            local part = itemObject:FindFirstChildWhichIsA("BasePart", true)
+            if part then return part.CFrame end
+            local ok, piv = pcall(function() return itemObject:GetPivot() end)
+            if ok and piv then return piv end
+        elseif itemObject:IsA("BasePart") then
+            return itemObject.CFrame
+        end
+        return nil
+    end
+
+    local preCF = getObjectCFrame()
+    if preCF then
+        pcall(function() LocalPlayer:RequestStreamAroundAsync(preCF.Position) end)
+    end
 
     local prompt = itemObject:FindFirstChild(promptName, true)
         or itemObject:FindFirstChildWhichIsA("ProximityPrompt", true)
-    if not prompt then
-        task.wait(0.5)
-        prompt = itemObject:FindFirstChild(promptName, true)
-            or itemObject:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if not prompt and preCF then
+        -- StreamingEnabled may not replicate child parts/prompts until character approaches the pivot.
+        pcall(function()
+            rootPart.AssemblyLinearVelocity = Vector3.zero
+            rootPart.AssemblyAngularVelocity = Vector3.zero
+            rootPart.CFrame = CFrame.lookAt(preCF.Position + Vector3.new(3.5, 2, 0), preCF.Position)
+        end)
+        local deadline = tick() + 2.5
+        while not prompt and itemObject.Parent and tick() < deadline do
+            pcall(function() LocalPlayer:RequestStreamAroundAsync(preCF.Position) end)
+            task.wait(0.1)
+            prompt = itemObject:FindFirstChild(promptName, true)
+                or itemObject:FindFirstChildWhichIsA("ProximityPrompt", true)
+        end
     end
     if not prompt then return false end
 
-    local targetCFrame
-    local promptParent = prompt.Parent
-    if promptParent and promptParent:IsA("BasePart") then
-        targetCFrame = promptParent.CFrame
-    elseif itemObject:IsA("Model") then
-        local part = itemObject:FindFirstChildWhichIsA("BasePart", true)
-        targetCFrame = part and part.CFrame or itemObject:GetPivot()
-    elseif itemObject:IsA("BasePart") then
-        targetCFrame = itemObject.CFrame
-    end
-
+    local targetCFrame = getObjectCFrame()
     if not targetCFrame then return false end
 
-    local offset = promptName == "BallClaimPrompt" and (targetCFrame.LookVector * 3 + Vector3.new(0, 2, 0)) or Vector3.new(0, 2, 0)
-    rootPart.CFrame = targetCFrame + offset
-    rootPart.AssemblyLinearVelocity = Vector3.zero
-    print(dbg .. "teleported to " .. tostring((targetCFrame + offset).Position) .. " | prompt=" .. tostring(prompt and prompt.Name))
+    local targetPos = targetCFrame.Position
+    local flatLook = Vector3.new(targetCFrame.LookVector.X, 0, targetCFrame.LookVector.Z)
+    if flatLook.Magnitude < 0.05 then
+        flatLook = Vector3.new(1, 0, 0)
+    else
+        flatLook = flatLook.Unit
+    end
+    local flatRight = Vector3.new(-flatLook.Z, 0, flatLook.X)
+    local sideOffsets = {
+        flatLook * 3.5 + Vector3.new(0, 1.5, 0),
+        flatRight * 3.5 + Vector3.new(0, 1.5, 0),
+        -flatLook * 3.5 + Vector3.new(0, 1.5, 0),
+        -flatRight * 3.5 + Vector3.new(0, 1.5, 0),
+    }
 
+    local hoverBV = Instance.new("BodyVelocity")
+    hoverBV.Name = "CollectorHoverVelocity"
+    hoverBV.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+    hoverBV.Velocity = Vector3.zero
+    local prevPlatformStand = hum and hum.PlatformStand or false
     pcall(function()
+        if hum then hum.PlatformStand = true end
+        hoverBV.Parent = rootPart
+    end)
+
+    local function pinBesideTarget(attemptIdx)
+        local latestCF = getObjectCFrame()
+        if latestCF then
+            targetCFrame = latestCF
+            targetPos = latestCF.Position
+        end
+        local off = sideOffsets[((attemptIdx - 1) % #sideOffsets) + 1]
+        local standPos = targetPos + off
+        local standCF = CFrame.lookAt(standPos, Vector3.new(targetPos.X, standPos.Y, targetPos.Z))
+        pcall(function()
+            rootPart.AssemblyLinearVelocity = Vector3.zero
+            rootPart.AssemblyAngularVelocity = Vector3.zero
+            rootPart.CFrame = standCF
+        end)
+        return standCF
+    end
+
+    local function waitPinned(duration, standCF)
+        local t0 = tick()
+        while tick() - t0 < duration do
+            if not itemObject.Parent then break end
+            pcall(function()
+                rootPart.AssemblyLinearVelocity = Vector3.zero
+                rootPart.AssemblyAngularVelocity = Vector3.zero
+                if standCF then rootPart.CFrame = standCF end
+            end)
+            task.wait(0.03)
+        end
+    end
+
+    local origHold = 0.35
+    pcall(function()
+        origHold = tonumber(prompt.HoldDuration) or 0.35
         prompt.RequiresLineOfSight = false
         prompt.MaxActivationDistance = 9999
-        prompt.HoldDuration = 0
     end)
-    print(dbg .. "prompt props set | enabled=" .. tostring(prompt.Enabled) .. " conns=" .. tostring(#getconnections(prompt.Triggered)))
 
     local claimedAttr = "Claimed_" .. LocalPlayer.UserId
+    local initialEnabled = true
+    pcall(function() initialEnabled = prompt.Enabled end)
     local function isCollected()
-        if not itemObject.Parent then return true end
-        return itemObject:GetAttribute(claimedAttr) == true
+        if not itemObject or not itemObject.Parent then return true end
+        if itemObject:GetAttribute(claimedAttr) == true then return true end
+        if initialEnabled and prompt and (not prompt.Parent or prompt.Enabled == false) then return true end
+        return false
     end
 
     local collected = false
-    for attempt = 1, 3 do
+    for attempt = 1, 4 do
         if isCollected() then
             collected = true
             break
         end
 
-        task.wait(0.1)
+        local standCF = pinBesideTarget(attempt)
+        pcall(function() LocalPlayer:RequestStreamAroundAsync(targetPos) end)
+        -- Allow character position and proximity state to replicate to the server.
+        waitPinned(attempt == 1 and 0.28 or 0.15, standCF)
+        if isCollected() then
+            collected = true
+            break
+        end
 
-        local fired = false
-        if typeof(fireproximityprompt) == "function" then
-            fired = pcall(fireproximityprompt, prompt)
+        if attempt == 2 or attempt == 4 then
+            -- Fall back to full hold timing matching server HoldDuration validation.
+            local holdDur = origHold > 0 and origHold or 0.35
+            pcall(function() prompt.HoldDuration = holdDur end)
+            local held = pcall(function() prompt:InputHoldBegin() end)
+            if not held then
+                pcall(function()
+                    VirtualInputManager:SendKeyEvent(true, prompt.KeyboardKeyCode or Enum.KeyCode.E, false, game)
+                end)
+            end
+            waitPinned(holdDur + 0.12, standCF)
+            if held then
+                pcall(function() prompt:InputHoldEnd() end)
+            else
+                pcall(function()
+                    VirtualInputManager:SendKeyEvent(false, prompt.KeyboardKeyCode or Enum.KeyCode.E, false, game)
+                end)
+            end
+        else
+            pcall(function() prompt.HoldDuration = 0 end)
+            local fired = false
+            if typeof(fireproximityprompt) == "function" then
+                fired = pcall(fireproximityprompt, prompt)
+            end
+            if not fired then
+                fired = pcall(function()
+                    prompt:InputHoldBegin()
+                    waitPinned(0.1, standCF)
+                    prompt:InputHoldEnd()
+                end)
+            end
+            if not fired then
+                pcall(function()
+                    VirtualInputManager:SendKeyEvent(true, prompt.KeyboardKeyCode or Enum.KeyCode.E, false, game)
+                    waitPinned(0.1, standCF)
+                    VirtualInputManager:SendKeyEvent(false, prompt.KeyboardKeyCode or Enum.KeyCode.E, false, game)
+                end)
+            end
         end
-        if not fired then
-            fired = pcall(function()
-                prompt:InputHoldBegin()
-                task.wait(0.1)
-                prompt:InputHoldEnd()
-            end)
-        end
-        if not fired then
-            pcall(function()
-                VirtualInputManager:SendKeyEvent(true, prompt.KeyboardKeyCode or Enum.KeyCode.E, false, game)
-                task.wait(0.1)
-                VirtualInputManager:SendKeyEvent(false, prompt.KeyboardKeyCode or Enum.KeyCode.E, false, game)
-            end)
-        end
-        print(dbg .. "attempt " .. attempt .. " fired | claimed=" .. tostring(itemObject:GetAttribute(claimedAttr)) .. " parent=" .. tostring(itemObject.Parent ~= nil))
 
         local startCheck = tick()
-        while not isCollected() and (tick() - startCheck < 0.5) do
+        while not isCollected() and (tick() - startCheck < 0.45) do
+            pinBesideTarget(attempt)
             task.wait(0.05)
         end
 
@@ -280,7 +391,12 @@ function genericCollectItem(itemObject, promptName)
         end
     end
 
-    print(dbg .. "done collected=" .. tostring(collected))
+    pcall(function()
+        if prompt and prompt.Parent then prompt.HoldDuration = origHold end
+        hoverBV:Destroy()
+        if hum and hum.Parent then hum.PlatformStand = prevPlatformStand end
+    end)
+
     if collected and type(wkOnCollect) == "function" then
         pcall(wkOnCollect, promptName)
     end
@@ -298,6 +414,10 @@ end
 
 function collectSingleCommandment(commandmentObject)
     return genericCollectItem(commandmentObject, "CommandmentClaimPrompt")
+end
+
+function collectSinglePochita(pochitaObject)
+    return genericCollectItem(pochitaObject, "PochitaClaimPrompt")
 end
 
 -- ================================================================
@@ -356,7 +476,7 @@ local Window = Fluent:CreateWindow({
 
 local Tabs = {
     Farm = Window:AddTab({ Title = "Farm", Icon = "crosshair" }),
-    Main = Window:AddTab({ Title = "Fire City Dungeon", Icon = "swords" }),
+    Main = Window:AddTab({ Title = "Dungeon", Icon = "swords" }),
     Gate = Window:AddTab({ Title = "Gate", Icon = "door-open" }),
     Trial = Window:AddTab({ Title = "Trial", Icon = "timer" }),
     Cursed = Window:AddTab({ Title = "Rush", Icon = "skull" }),
@@ -388,6 +508,47 @@ local Tabs = {
 task.wait()
 
 local Options = Fluent.Options
+STATIC_UI_READY = false
+
+function sortedWorldKeys(worlds)
+    local keys = {}
+    if type(worlds) ~= "table" then return keys end
+    for k, v in pairs(worlds) do
+        local wn = tonumber(k)
+        if wn and v ~= nil then
+            keys[#keys + 1] = wn
+        end
+    end
+    table.sort(keys)
+    return keys
+end
+
+POTION_FAMILY_LIST = { "Power", "Damage", "XP", "Yen", "Drop", "Luck", "CritChance", "CritDamage", "ShinyChance" }
+
+do
+local reloadToken = 0
+function reloadSavedConfig()
+    reloadToken = reloadToken + 1
+    local myToken = reloadToken
+    task.delay(0.25, function()
+        if myToken ~= reloadToken or not STATIC_UI_READY then return end
+        pcall(function()
+            if not (SaveManager and SaveManager.Load) then return end
+            local name = SaveManager.AutoSaveConfigName or "__autosave"
+            local opts = SaveManager.GetOptions and SaveManager:GetOptions()
+            if type(opts) == "table" and opts.autoload then
+                name = opts.autoload
+            end
+            SaveManager:Load(name)
+        end)
+        pcall(function()
+            if SaveManager and SaveManager.SetupAutoSaveHooks then
+                SaveManager:SetupAutoSaveHooks()
+            end
+        end)
+    end)
+end
+end
 
 -- ================================================================
 --  [05B] UI: ANIMATION SPEED
@@ -600,6 +761,24 @@ local CrowStatusParagraph = Tabs.BallCrow:AddParagraph({
     Content = "Status: Idle\nDetected: 0 | Collected: 0 | Skipped: 0"
 })
 
+Tabs.BallCrow:AddSection("Auto Collect Pochita (World 28)")
+Tabs.BallCrow:AddToggle("AutoCollectPochita", { Title = "Auto Collect Pochita", Default = false })
+Tabs.BallCrow:AddToggle("AutoPochitaServerHop", { Title = "Auto Server Hop (Pochita)", Default = false })
+Tabs.BallCrow:AddToggle("AutoReturnPochita", { Title = "Auto Return (Pochita)", Description = "Returns to saved position after collecting (if server hop is off)", Default = false })
+Tabs.BallCrow:AddButton({
+    Title = "Save Pochita Return Position",
+    Description = "",
+    Callback = function()
+        saveCollectorPosition("Pochita")
+        Fluent:Notify({ Title = "Pochita", Content = "Return position saved!", Duration = 3 })
+    end
+})
+
+local PochitaStatusParagraph = Tabs.BallCrow:AddParagraph({
+    Title = "Pochita Collector Status",
+    Content = "Status: Idle\nDetected: 0 | Collected: 0 | Skipped: 0"
+})
+
 local LOADOUT_STAT_VALUES = { "Power", "Yen", "Damage", "XP", "Drop", "Luck" }
 -- ================================================================
 --  [08] UI: GAMEMODE TABS
@@ -675,15 +854,15 @@ Tabs.Trial:AddToggle("AutoLeaveTrialInsane", { Title = "Auto Leave", Default = f
 Tabs.Trial:AddSlider("LeaveTrialInsaneRoom", { Title = "Leave Room", Min = 1, Max = 50, Default = 50, Rounding = 0.1 })
 addLoadoutUI(Tabs.Trial, "TrialInsane")
 
-local GATE_RANK_VALUES = { "E", "D", "C", "B", "A" }
+local GATE_RANK_VALUES = { "E", "D", "C", "B", "A", "Red" }
 Tabs.Gate:AddToggle("AutoGate", { Title = "Auto Gate", Default = false })
 Tabs.Gate:AddDropdown("GateRanks", { Title = "Select Ranks", Values = GATE_RANK_VALUES, Multi = true, Default = {} })
-Tabs.Gate:AddToggle("AutoLeaveGate", { Title = "Auto Leave Gate", Default = false })
-Tabs.Gate:AddSlider("LeaveGateWave", { Title = "Leave Wave", Min = 1, Max = 50, Default = 50, Rounding = 0.1 })
 addLoadoutUI(Tabs.Gate, "Gate")
 
-Tabs.Gate:AddSection("Multi Select")
+Tabs.Gate:AddSection("Gate Leave")
 Tabs.Gate:AddToggle("GateDevMode", { Title = "Multi Select", Description = "Per-rank auto leave settings", Default = false })
+Tabs.Gate:AddToggle("AutoLeaveGate", { Title = "Auto Leave Gate", Default = false })
+Tabs.Gate:AddSlider("LeaveGateWave", { Title = "Leave Wave", Min = 1, Max = 50, Default = 50, Rounding = 0.1 })
 
 local gateDevEls = {}
 local gateDevValues = {}
@@ -740,6 +919,7 @@ Tabs.Raids:AddSlider("LeaveSinsRaidWave", { Title = "Leave Wave", Min = 1, Max =
 addLoadoutUI(Tabs.Raids, "SinsRaid")
 Tabs.Raids:AddToggle("AutoShrineGoddess", { Title = "Auto Goddess Shrine", Default = false })
 Tabs.Raids:AddToggle("AutoShrineDemonKing", { Title = "Auto Demon King Shrine", Default = false })
+Tabs.Raids:AddToggle("AutoShrineOtsutsuki", { Title = "Auto Otsutsuki Shrine (World 18)", Default = false })
 
 local shrineLib = nil
 local shrineData = nil
@@ -760,18 +940,28 @@ local function shrineEnsureLibrary()
 end
 
 local function shrineOffer(key, offerAmount)
-    pcall(function()
+    local ok, sent = pcall(function()
         local oc = shrineLib.getConfig("OfferingConfig")
-        local current = shrineData.Data and shrineData.Data.Offerings and shrineData.Data.Offerings[key] or 0
-        if oc and oc:IsMaxed(key, tonumber(current) or 0) then
+        if not oc then return false end
+        local shrine = oc.Shrines and oc.Shrines[key]
+        if shrine and shrine.WorldId and not checkWorldUnlocked(shrine.WorldId, shrineData, shrineLib) then
             return false
         end
-        local balance = shrineData.Data and tonumber(shrineData.Data[oc.CostItemId]) or 0
+        local current = shrineData.Data and shrineData.Data.Offerings and shrineData.Data.Offerings[key] or 0
+        if oc.IsMaxed and oc:IsMaxed(key, tonumber(current) or 0) then
+            return false
+        end
+        local costId = (shrine and shrine.CostItemId) or oc.CostItemId or "OfferingCoin"
+        local balance = shrineData.Data and tonumber(shrineData.Data[costId]) or 0
         if balance < (offerAmount or 1) then return false end
         local b = shrineLib.getBridge("OfferShrine")
-        if b then b:Fire(key, offerAmount or 1) end
-        return true
+        if b then
+            b:Fire(key, offerAmount or 1)
+            return true
+        end
+        return false
     end)
+    return ok and sent == true
 end
 
 
@@ -789,28 +979,20 @@ task.spawn(function()  -- shrine: offering loop
 
         local goddessOn = Options.AutoShrineGoddess and Options.AutoShrineGoddess.Value
         local demonOn = Options.AutoShrineDemonKing and Options.AutoShrineDemonKing.Value
-        if not goddessOn and not demonOn then
+        local otsuOn = Options.AutoShrineOtsutsuki and Options.AutoShrineOtsutsuki.Value
+        if not goddessOn and not demonOn and not otsuOn then
             continue
         end
 
-        local oc = shrineLib.getConfig("OfferingConfig")
-        local goddessDone = false
-        local demonDone = false
-        pcall(function()
-            if goddessOn then
-                local c = shrineData.Data and shrineData.Data.Offerings and shrineData.Data.Offerings.Goddess or 0
-                goddessDone = oc and oc:IsMaxed("Goddess", tonumber(c) or 0) == true
-            end
-            if demonOn then
-                local c = shrineData.Data and shrineData.Data.Offerings and shrineData.Data.Offerings.DemonKing or 0
-                demonDone = oc and oc:IsMaxed("DemonKing", tonumber(c) or 0) == true
-            end
-        end)
-
-        if goddessOn and not goddessDone then
-            shrineOffer("Goddess", 100)
-        elseif demonOn and not demonDone then
-            shrineOffer("DemonKing", 100)
+        local fired = false
+        if goddessOn then
+            fired = shrineOffer("Goddess", 100)
+        end
+        if not fired and demonOn then
+            fired = shrineOffer("DemonKing", 100)
+        end
+        if not fired and otsuOn then
+            shrineOffer("Otsutsuki", 100)
         end
     end
 end)
@@ -956,8 +1138,8 @@ Tabs.Position:AddButton({
         local currentPosStr = "nil"
 
         if visibility then
-            local w = string.match(visibility, "^World:(%d+)$")
-            if not w then w = string.match(visibility, "World(%d+)") end
+            local w = string.match(visibility, "^World:(-?%d+)$")
+            if not w then w = string.match(visibility, "World(-?%d+)") end
             if not w then w = visibility end
             savedReturnWorld = w
             currentWorld = w
@@ -1255,16 +1437,28 @@ local function acquireLibraryData()
 end
 
 local ALL_BRIDGES = {
-    "DungeonJoin", "RaidGateTeleport", "TimeTrialJoin", "RaidJoin", "DefenseJoin", "BossRushJoin", "RequestChangeWorld",
-    "RaidLeave", "DungeonLeave", "DefenseLeave", "BossRushLeave", "TimeTrialLeave",
-    "RaidAnnouncement", "RankUp", "BuyWorld", "RedeemCode", "QuestCollect", "SideQuestAcceptRequest",
+    "DungeonJoin", "RaidGateTeleport", "TimeTrialJoin", "RaidJoin", "DefenseJoin", "BossRushJoin", "TowerJoin",
+    "EternityHotelStart", "EternityHotelLeave", "EternityHotelState", "EternityHotelEnded", "EternityHotelMapReady",
+    "NinjaExamStart", "NinjaExamLeave", "NinjaExamState", "NinjaExamEnded", "NinjaExamMapReady",
+    "RagnarokTournamentStart", "RagnarokTournamentLeave", "RagnarokTournamentState", "RagnarokTournamentEnded", "RagnarokTournamentMapReady",
+    "RequestChangeWorld", "RaidLeave", "DungeonLeave", "DefenseLeave", "BossRushLeave", "TimeTrialLeave", "TowerLeave",
+    "TowerActiveStatus", "TowerState", "TowerEnded", "TowerSettings", "TowerLandingChoice", "TowerUseTicket",
+    "RaidAnnouncement", "RankUp", "BuyWorld", "RedeemCode", "RedeemAllCodes", "QuestCollect", "SideQuestAcceptRequest",
     "GachaRoll", "GachaResult", "GrimoireRoll", "GrimoireResult", "TitanRoll", "TitanResult",
     "SwordRoll", "SwordResult", "PlayerPassiveRoll", "PlayerPassiveResult",
     "SwordPassiveRollRequest", "SwordPassiveState", "PetPassiveRollRequest", "PetPassiveState",
+    "TitanPassiveRollRequest", "TitanPassiveState", "TitanPassiveResult",
+    "ShadowPassiveRollRequest", "ShadowPassiveState", "ShadowPassiveResult",
+    "GrimoirePassiveRollRequest", "GrimoirePassiveState", "GrimoirePassiveResult",
+    "PrimordialPassiveRollRequest", "PrimordialPassiveState", "PrimordialPassiveResult",
     "EquipBest", "EquipBestSword", "EquipBestLoadout", "FuseAllSwords", "OpenEgg",
     "PromotionRankPromote", "PromotionRankState", "PromotionRankStateRequest", "RangeUpgradeRequest",
-    "ClaimIndexReward", "CraftPet", "ExchangeCraftRequest", "MerchantBuy", "OfferShrine",
-    "RelicAscendRequest", "RelicAutoUpgradeRequest", "Upgrades2Data", "UsePotion", "PotionState",
+    "ClaimIndexReward", "ClaimAllAchievements", "GlobalQuestClaimAll", "ChestClaim", "CommandmentAction", "CommandmentClaimed",
+    "CraftPet", "ExchangeCraftRequest", "MerchantBuy", "TrialShopBuy", "DefenseShopBuy", "AssassinMerchantBuy",
+    "GardenArtShopPurchaseRequest", "LegacySkinShopBuy", "DevilMerchantBuy", "DevilUpgradeBuy", "OfferShrine",
+    "RelicAscendRequest", "RelicAutoUpgradeRequest", "RelicUpgradeRequest", "RelicMaxUpgradeRequest",
+    "EternityUpgradeBuy", "EternityUpgradeAuto", "UpgradesRequest", "Upgrades2Request", "Upgrades2Data",
+    "UsePotion", "UseAllPotions", "PotionPauseToggle", "PotionCategoryPause", "PotionState",
     "EvolutionRequest", "EvolutionResult",
 }
 
@@ -1304,8 +1498,12 @@ local function leaveModeDirect()
         or vis:match("^BossRush:") and "BossRushLeave"
         or vis:match("^Trial:") and "TimeTrialLeave"
         or vis:match("^Tower:") and "TowerLeave"
+        or vis:match("^EternityHotel:") and "EternityHotelLeave"
+        or vis:match("^NinjaExam:") and "NinjaExamLeave"
+        or vis:match("^RagnarokTournament:") and "RagnarokTournamentLeave"
     if not bridgeName then return false end
-    if bridgeName == "TowerLeave" then
+    if bridgeName == "TowerLeave" or bridgeName == "EternityHotelLeave"
+        or bridgeName == "NinjaExamLeave" or bridgeName == "RagnarokTournamentLeave" then
         pcall(function()
             local bridge = Bridges.get(bridgeName)
             if bridge then bridge:Fire() end
@@ -1480,8 +1678,18 @@ local function hookGateBridge()
 
             RaidAnnouncement:Connect(function(data)
                 if type(data) == "table" and data.NotifyKind == "GamemodeOpen" and data.GateTeleport == true then
+                    if data.Key ~= nil and tostring(data.Key) ~= "World5" then return end
+                    local rank = data.GateRank
+                    if type(rank) ~= "string" or rank == "" then
+                        local txt = (tostring(data.Name or "") .. " " .. tostring(data.Title or "")):lower()
+                        if txt:find("red gate", 1, true) then
+                            rank = "Red"
+                        else
+                            rank = tostring(data.Name or data.Title or ""):match("Rank%s+([A-Z]+)")
+                        end
+                    end
                     GateBridgeOpen = true
-                    GateBridgeRank = data.GateRank
+                    GateBridgeRank = rank
                     GateBridgeTime = tick()
                 end
             end)
@@ -1564,6 +1772,15 @@ function fireJoinDungeon()
 end
 
 function fireJoinGate()
+    local ok, fired = pcall(function()
+        local b = Bridges.get("RaidGateTeleport")
+        if b then
+            b:Fire("World5")
+            return true
+        end
+        return false
+    end)
+    if ok and fired then return true end
     local event = getBridgeEvent()
     local id = resolveBridgeId("RaidGateTeleport")
     if not event or not id then return false end
@@ -1904,8 +2121,23 @@ function discRequirement(e)
             return "Need " .. tostring(e.cost.ItemId) .. " x" .. tostring(need)
         end
     end
-    if e.kind == "Tower" then
-        if #discSessionKeys("Tower") == 0 then return "Waiting tower session" end
+    if e.kind == "NinjaExam" then
+        local lib, data = discData()
+        if lib and data and data.Data then
+            local utilOk, neUtil = pcall(function() return lib.getUtil("NinjaExamStateUtil") end)
+            local clockOk, scUtil = pcall(function() return lib.getUtil("ServerClockUtil") end)
+            if utilOk and neUtil then
+                if neUtil.IsFinalRank and neUtil.IsFinalRank(data.Data, e.cfgKey) then
+                    return "Max rank reached"
+                end
+                if clockOk and scUtil and neUtil.GetCooldownRemaining then
+                    local rem = tonumber(neUtil.GetCooldownRemaining(data.Data, scUtil.Now(), e.cfgKey)) or 0
+                    if rem > 0 then
+                        return "Cooldown (" .. tostring(math.ceil(rem)) .. "s)"
+                    end
+                end
+            end
+        end
     end
     return nil
 end
@@ -1975,16 +2207,28 @@ function discDetectEntry(e)
             or e.kind == "Dungeon" and "DungeonArenas"
             or e.kind == "BossRush" and "BossRushArenas"
             or e.kind == "Tower" and "TowerArenas"
+            or e.kind == "EternityHotel" and "EternityHotelArenas"
+            or e.kind == "NinjaExam" and "NinjaExamArenas"
+            or e.kind == "RagnarokTournament" and "RagnarokTournamentArenas"
         local prefix = e.kind == "Raid" and "^Raid:"
             or e.kind == "Defense" and "^Defense:"
             or e.kind == "Trial" and "^Trial:"
             or e.kind == "Dungeon" and "^Dungeon:"
             or e.kind == "BossRush" and "^BossRush:"
             or e.kind == "Tower" and "^Tower:"
+            or e.kind == "EternityHotel" and "^EternityHotel:"
+            or e.kind == "NinjaExam" and "^NinjaExam:"
+            or e.kind == "RagnarokTournament" and "^RagnarokTournament:"
         if not containerName then return end
         local keyPart = vs:match(prefix .. "(.+)")
         local wantKey = e.cfgKey
-        if keyPart and (keyPart == wantKey or keyPart:find("^" .. wantKey)) then
+        local directMatch = keyPart and (
+            keyPart == wantKey or keyPart:find("^" .. wantKey)
+            or e.kind == "EternityHotel"
+            or e.kind == "RagnarokTournament"
+            or (e.kind == "NinjaExam" and keyPart:find("^" .. wantKey))
+        )
+        if directMatch then
             inMode = true
             local container = workspace:FindFirstChild(containerName)
             if container then
@@ -1992,7 +2236,8 @@ function discDetectEntry(e)
                 folder = arena and arena:FindFirstChild("Enemies")
                 if not folder then
                     for _, a in ipairs(container:GetChildren()) do
-                        if a.Name == wantKey or string.find(a.Name, "^" .. wantKey) then
+                        if a.Name == wantKey or string.find(a.Name, "^" .. wantKey)
+                            or e.kind == "EternityHotel" or e.kind == "RagnarokTournament" then
                             if e.kind == "BossRush" and e.modeId then
                                 local mid = a:GetAttribute("BossRushModeId")
                                 if mid and mid ~= e.modeId then continue end
@@ -2003,12 +2248,30 @@ function discDetectEntry(e)
                 end
             end
         elseif e.kind == "Tower" then
+            if vs:find("^Tower:World14") then return end
             local gui = LocalPlayer.PlayerGui:FindFirstChild("TowerGui")
             if gui and gui.Enabled and gui:FindFirstChild("Main") and gui.Main.Visible then
                 local container = workspace:FindFirstChild("TowerArenas")
                 if container then
                     for _, a in ipairs(container:GetChildren()) do
-                        if a:FindFirstChild("Enemies") then inMode = true; folder = a.Enemies; break end
+                        if string.find(a.Name, "^" .. wantKey) and a:FindFirstChild("Enemies") then
+                            inMode = true; folder = a.Enemies; break
+                        end
+                    end
+                end
+            end
+        elseif e.kind == "EternityHotel" or e.kind == "NinjaExam" or e.kind == "RagnarokTournament" then
+            local guiName = e.kind == "EternityHotel" and "EternityHotelGui"
+                or e.kind == "NinjaExam" and "NinjaExamGui"
+                or "RagnarokTournamentGui"
+            local gui = LocalPlayer.PlayerGui:FindFirstChild(guiName)
+            if gui and gui.Enabled and gui:FindFirstChild("Main") and gui.Main.Visible then
+                local container = workspace:FindFirstChild(containerName)
+                if container then
+                    for _, a in ipairs(container:GetChildren()) do
+                        if a:FindFirstChild("Enemies") then
+                            inMode = true; folder = a.Enemies; break
+                        end
                     end
                 end
             end
@@ -2103,6 +2366,43 @@ function discFire(e)
         return discFireRush(e)
     elseif e.kind == "Tower" then
         return discFireTower(e)
+    elseif e.kind == "EternityHotel" then
+        local ok = false
+        pcall(function()
+            local startFloor = 1
+            local lib, data = discData()
+            local eh = lib and lib.getConfig and lib.getConfig("EternityHotelConfig")
+            if eh and data and data.Data and eh.GetStartFloors then
+                local floors = eh:GetStartFloors(data.Data)
+                if type(floors) == "table" and #floors > 0 then
+                    startFloor = tonumber(floors[#floors]) or 1
+                end
+            end
+            local b = Bridges.get("EternityHotelStart")
+            if b then b:Fire({ StartFloor = startFloor }); ok = true end
+        end)
+        return ok
+    elseif e.kind == "NinjaExam" then
+        local ok = false
+        pcall(function()
+            local b = Bridges.get("NinjaExamStart")
+            if b then b:Fire(e.cfgKey); ok = true end
+        end)
+        return ok
+    elseif e.kind == "RagnarokTournament" then
+        local ok = false
+        pcall(function()
+            local mode = "Fresh"
+            local _, data = discData()
+            local rtData = data and data.Data and data.Data.RagnarokTournament
+            local solo = (type(rtData) == "table" and type(rtData.Solo) == "table") and rtData.Solo or rtData
+            if type(solo) == "table" and (tonumber(solo.ResumeWave) or 1) > 1 then
+                mode = "Resume"
+            end
+            local b = Bridges.get("RagnarokTournamentStart")
+            if b then b:Fire({ Restart = mode }); ok = true end
+        end)
+        return ok
     end
     return false
 end
@@ -2219,7 +2519,7 @@ function discBuildEntries()
                                         id = id, kind = "BossRush", cfgKey = tostring(rk), modeId = mid,
                                         name = tostring(mv.Name or (rv.Name .. " " .. mid)),
                                         world = tonumber(rv.WorldId or mv.WorldId) or 11,
-                                        maxProgress = tonumber(mv.TotalWaves) or 50, progKind = "Wave",
+                                        maxProgress = tonumber(mv.TotalWaves) or (mv.InfiniteWaves == true and 300 or 50), progKind = "Wave",
                                         cost = mv.Cost, infinite = mv.InfiniteWaves == true,
                                     })
                                 end
@@ -2242,10 +2542,52 @@ function discBuildEntries()
                             id = id, kind = "Tower", cfgKey = tostring(k),
                             name = tostring(v.Name or k), world = tonumber(v.WorldId) or 14,
                             maxProgress = tonumber(v.TotalFloors) or 80, progKind = "Floor",
+                            cost = v.Cost or v.EntryCost,
                         })
                     end
                 end
             end
+        end
+    end)
+    pcall(function()
+        local eh = lib.getConfig("EternityHotelConfig")
+        if type(eh) == "table" and eh.Enabled ~= false and not KNOWN_MODE_IDS["EternityHotel"] then
+            table.insert(out, {
+                id = "EternityHotel", kind = "EternityHotel", cfgKey = "World28",
+                name = tostring(eh.Name or "Eternity Hotel"), world = tonumber(eh.WorldId) or 28,
+                maxProgress = tonumber(eh.MaxCheckpoint) or 10000, progKind = "Wave",
+                cost = eh.EntryCost, infinite = true,
+            })
+        end
+    end)
+    pcall(function()
+        local ne = lib.getConfig("NinjaExamConfig")
+        if type(ne) == "table" and ne.Enabled ~= false and ne.GetLadderKeys then
+            for _, lk in ipairs(ne:GetLadderKeys()) do
+                local id = tostring(lk)
+                if not KNOWN_MODE_IDS[id] then
+                    local ld = ne.GetLadder and ne:GetLadder(lk)
+                    table.insert(out, {
+                        id = id, kind = "NinjaExam", cfgKey = id,
+                        name = tostring(ld and ld.Name or id),
+                        world = tonumber(ld and ld.WorldId) or tonumber(ne.WorldId) or 18,
+                        maxProgress = 25, progKind = "Wave",
+                    })
+                end
+            end
+        end
+    end)
+    pcall(function()
+        local rt = lib.getConfig("RagnarokTournamentConfig")
+        if type(rt) == "table" and rt.Enabled ~= false and not KNOWN_MODE_IDS["RagnarokTournament"] then
+            local maxW = (rt.GetWaveCount and rt:GetWaveCount()) or (type(rt.Waves) == "table" and #rt.Waves) or 13
+            table.insert(out, {
+                id = "RagnarokTournament", kind = "RagnarokTournament", cfgKey = "26_Raid",
+                name = tostring(rt.Name or "Ragnarok Tournament"),
+                world = tonumber(rt.WorldId) or 26,
+                maxProgress = tonumber(maxW) or 13, progKind = "Wave",
+                cost = rt.EntryCost,
+            })
         end
     end)
     table.sort(out, function(a, b)
@@ -2277,7 +2619,7 @@ function discSwapChanged(drop, val)
 end
 
 function discEntryUI(e, prioValues)
-    local tab = e.kind == "Raid" and Tabs.Raids
+    local tab = (e.kind == "Raid" or e.kind == "RagnarokTournament") and Tabs.Raids
         or e.kind == "Defense" and Tabs.Defense
         or e.kind == "Trial" and Tabs.Trial
         or e.kind == "Dungeon" and Tabs.Main
@@ -2305,7 +2647,7 @@ function discEntryUI(e, prioValues)
         ARENA_TIMING_MODES[#ARENA_TIMING_MODES + 1] = e.id
     end
     Tabs.Potions:AddSection(e.name .. " Potions")
-    Tabs.Potions:AddDropdown("GM" .. e.id .. "Potions", { Title = e.name, Values = { "Power", "Damage", "XP", "Yen", "Drop", "Luck" }, Multi = true, Default = {} })
+    Tabs.Potions:AddDropdown("GM" .. e.id .. "Potions", { Title = e.name, Values = POTION_FAMILY_LIST, Multi = true, Default = {} })
 end
 
 function discMerge()
@@ -2351,6 +2693,7 @@ function discBoot()
     DISC_BOOTED = true
     task.spawn(function()
         if setthreadidentity then pcall(setthreadidentity, 8) end
+        while not STATIC_UI_READY do task.wait(0.05) end
         local waited = 0
         while waited < 240 do
             local lib, data = discData()
@@ -2358,6 +2701,8 @@ function discBoot()
             task.wait(0.5)
             waited = waited + 1
         end
+        local baseCount = #PRI_SWAP_REG
+        if baseCount < 25 then baseCount = 25 end
         local found = {}
         pcall(function() found = discBuildEntries() end)
         for _, e in ipairs(found) do
@@ -2371,7 +2716,7 @@ function discBoot()
             e.prio = e.id .. "Priority"
             e.loadT = e.id .. "Loadout"
             e.loadS = e.id .. "LoadoutStat"
-            e.defPrio = 30 + e.dindex
+            e.defPrio = baseCount + e.dindex
             e.fireFn = function() return discFire(e) end
             DISCOVERED[#DISCOVERED + 1] = e
             MODE_BY_ID[e.id] = e
@@ -2379,7 +2724,10 @@ function discBoot()
         pcall(function() discMerge() end)
         if #DISCOVERED > 0 then
             local prioValues = {}
-            for i = 1, 25 + #DISCOVERED do prioValues[#prioValues + 1] = tostring(i) end
+            for i = 1, baseCount + #DISCOVERED do prioValues[#prioValues + 1] = tostring(i) end
+            for _, reg in ipairs(PRI_SWAP_REG) do
+                pcall(setDropdownValues, reg.drop, prioValues)
+            end
             pcall(function()
                 Tabs.Farm:AddSection("Auto Discovery")
                 DISC_FOUND_PARA = Tabs.Farm:AddParagraph({ Title = "Discovered Modes", Content = "Found: 0" })
@@ -2391,15 +2739,9 @@ function discBoot()
             local names = {}
             for _, e in ipairs(DISCOVERED) do names[#names + 1] = e.name end
             if DISC_FOUND_PARA then UiBus.set(DISC_FOUND_PARA, "Found: " .. tostring(#DISCOVERED) .. "\n" .. table.concat(names, ", ")) end
-            pcall(function()
-                if SaveManager and SaveManager.Load then
-                    local nm = SaveManager.AutoSaveConfigName or "__autosave"
-                    local ok2, opts = pcall(function() return SaveManager.GetOptions and SaveManager:GetOptions() end)
-                    if ok2 and type(opts) == "table" and opts.autoload then nm = opts.autoload end
-                    SaveManager:Load(nm)
-                end
-                if SaveManager and SaveManager.SetupAutoSaveHooks then SaveManager:SetupAutoSaveHooks() end
-            end)
+            if type(reloadSavedConfig) == "function" then
+                reloadSavedConfig()
+            end
         elseif DISC_FOUND_PARA == nil then
             pcall(function()
                 Tabs.Farm:AddSection("Auto Discovery")
@@ -2917,7 +3259,7 @@ loadCollectorPositions()
 function saveCollectorPosition(key)
     local root = getRootPart()
     local vis = LocalPlayer:GetAttribute("VisibilityContext")
-    local world = vis and tostring(vis):match("World:(%d+)") or nil
+    local world = vis and tostring(vis):match("World:(-?%d+)") or nil
     collectorPositions[key] = {
         world = world,
         cframe = root and { root.CFrame:GetComponents() } or nil,
@@ -3011,7 +3353,8 @@ local DETECT_CFG = {
                 or isModeContext("TimelessRaid", vis) or isModeContext("NinjaRaid", vis)
                 or isModeContext("SinsRaid", vis) or isModeContext("OwlSuppression", vis)
                 or isModeContext("SanctuaryPast", vis) or isModeContext("SanctuaryPresent", vis)
-                or isModeContext("SanctuaryFuture", vis) or isDiscRaidVis(vis) then
+                or isModeContext("SanctuaryFuture", vis) or isDiscRaidVis(vis)
+                or string.find(vis, "^Raid:MaxTac") then
                 return false
             end
             if string.find(vis, "^Raid:") then return true end
@@ -3025,12 +3368,14 @@ local DETECT_CFG = {
                 and not string.find(name, "^World7") and not string.find(name, "^World6")
                 and not string.find(name, "^World0") and not string.find(name, "^World1_")
                 and not string.find(name, "^World12") and not string.find(name, "^World16")
-                and not string.find(name, "^Sanctuary") and not isDiscRaidName(name)
+                and not string.find(name, "^Sanctuary") and not string.find(name, "^MaxTac")
+                and not isDiscRaidName(name)
         end,
         includeGui = function(name)
             return not string.find(name, "^World1Aldedo") and not string.find(name, "^World10")
                 and not string.find(name, "^World12") and not string.find(name, "^World16")
-                and not string.find(name, "^Sanctuary") and not isDiscRaidName(name)
+                and not string.find(name, "^Sanctuary") and not string.find(name, "^MaxTac")
+                and not isDiscRaidName(name)
         end,
     },
     Trial = {
@@ -3168,7 +3513,7 @@ function readCurrentWave()
     local wave = 0
     pcall(function()
         local mode = State.currentMode
-        local gui, path
+        local gui
 
         if mode == "CursedRush" or mode == "KingCursesRush" or mode == "ZabanRush" then
             gui = LocalPlayer.PlayerGui:FindFirstChild("BossRushGui")
@@ -3184,6 +3529,12 @@ function readCurrentWave()
                 gui = LocalPlayer.PlayerGui:FindFirstChild("BossRushGui")
             elseif gk == "Tower" then
                 gui = LocalPlayer.PlayerGui:FindFirstChild("TowerGui")
+            elseif gk == "EternityHotel" then
+                gui = LocalPlayer.PlayerGui:FindFirstChild("EternityHotelGui")
+            elseif gk == "NinjaExam" then
+                gui = LocalPlayer.PlayerGui:FindFirstChild("NinjaExamGui")
+            elseif gk == "RagnarokTournament" then
+                gui = LocalPlayer.PlayerGui:FindFirstChild("RagnarokTournamentGui")
             else
                 gui = LocalPlayer.PlayerGui:FindFirstChild("RaidGui")
             end
@@ -3191,7 +3542,7 @@ function readCurrentWave()
 
         if gui then
             local main = gui:FindFirstChild("Main")
-            local waveLabel = main and main:FindFirstChild("Wave")
+            local waveLabel = main and (main:FindFirstChild("Wave") or main:FindFirstChild("Loop"))
             if waveLabel and waveLabel:IsA("TextLabel") then
                 wave = tonumber(waveLabel.Text:match("(%d+)")) or 0
             end
@@ -3307,7 +3658,7 @@ task.spawn(function()  -- mode detect + state update
         local inTower, towerFolder = false, nil
         pcall(function()
             local visibility = LocalPlayer:GetAttribute("VisibilityContext")
-            if visibility and string.find(tostring(visibility), "^Tower:") then
+            if visibility and string.find(tostring(visibility), "^Tower:World14") then
                 inTower = true
                 local container = workspace:FindFirstChild("TowerArenas")
                 if container then
@@ -3316,11 +3667,11 @@ task.spawn(function()  -- mode detect + state update
                     towerFolder = arena and arena:FindFirstChild("Enemies")
                     if not towerFolder then
                         for _, a in ipairs(container:GetChildren()) do
-                            if a:FindFirstChild("Enemies") then towerFolder = a.Enemies; break end
+                            if string.find(a.Name, "^World14") and a:FindFirstChild("Enemies") then towerFolder = a.Enemies; break end
                         end
                     end
                 end
-            else
+            elseif not (visibility and string.find(tostring(visibility), "^Tower:")) then
                 local gui = LocalPlayer.PlayerGui:FindFirstChild("TowerGui")
                 if gui and gui.Enabled then
                     local main = gui:FindFirstChild("Main")
@@ -3328,7 +3679,7 @@ task.spawn(function()  -- mode detect + state update
                         local container = workspace:FindFirstChild("TowerArenas")
                         if container then
                             for _, a in ipairs(container:GetChildren()) do
-                                if a:FindFirstChild("Enemies") then
+                                if string.find(a.Name, "^World14") and a:FindFirstChild("Enemies") then
                                     inTower = true; towerFolder = a.Enemies; break
                                 end
                             end
@@ -3570,7 +3921,7 @@ task.spawn(function()  -- mode detect + state update
         }
 
         for _, e in ipairs(DISCOVERED) do
-            State.canJoin[e.id] = discCanJoin(e)
+            canJoin[e.id] = discCanJoin(e)
         end
 
         if State.currentMode then
@@ -4243,7 +4594,7 @@ local function collectSukunaFinger(arena)
     local startTime = tick()
 
     while (tick() - startTime < 20) do
-        if not (Options.AutoCollectSukuna and Options.AutoCollectSukuna.Value) or not isInCursedRush() then
+        if not (Options.AutoCollectSukuna and Options.AutoCollectSukuna.Value) or not detectCursedRush() then
             disableHover()
             return false
         end
@@ -4327,7 +4678,7 @@ task.spawn(function()  -- cursed farm loop
                 if tl2 and tl2.Visible then return false end
                 return Options.AutoFarmCursed and Options.AutoFarmCursed.Value
                     and not isCollectingSukuna
-                    and isInCursedRush()
+                    and detectCursedRush()
             end, enemiesFolder)
         else
             disableHover()
@@ -4343,10 +4694,11 @@ end
 do
 local function initPriorityUI()
 local PRIORITY_VALUES = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25" }
-local updatingPriority = false
 
+Tabs.Priority:AddSection("Priority Settings")
 Tabs.Priority:AddToggle("LeaveForHigherPriority", { Title = "Leave for Higher Priority", Default = false })
 
+Tabs.Priority:AddSection("Mode Priorities")
 local DungeonPriorityDrop = Tabs.Priority:AddDropdown("DungeonPriority", { Title = "Dungeon", Values = PRIORITY_VALUES, Multi = false, Default = "1" })
 local GatePriorityDrop = Tabs.Priority:AddDropdown("GatePriority", { Title = "Gate", Values = PRIORITY_VALUES, Multi = false, Default = "2" })
 local TrialEasyPriorityDrop = Tabs.Priority:AddDropdown("TrialEasyPriority", { Title = "Trial Easy", Values = PRIORITY_VALUES, Multi = false, Default = "3" })
@@ -4401,57 +4753,11 @@ local allPriorityDrops = {
     { drop = TowerPriorityDrop, key = "TowerPriority" },
 }
 
-local lastPriorityValue = {}
 for _, entry in ipairs(allPriorityDrops) do
-    lastPriorityValue[entry.key] = Options[entry.key].Value
+    PRI_SWAP_REG[#PRI_SWAP_REG + 1] = entry
+    PRI_SWAP_LAST[entry.key] = Options[entry.key] and Options[entry.key].Value
+    entry.drop:OnChanged(function(val) discSwapChanged(entry.drop, val) end)
 end
-
-local function onPriorityChanged(changedDrop, newVal)
-    local changedKey = nil
-    for _, entry in ipairs(allPriorityDrops) do
-        if entry.drop == changedDrop then changedKey = entry.key break end
-    end
-    if not changedKey then return end
-    local oldVal = lastPriorityValue[changedKey]
-    lastPriorityValue[changedKey] = newVal
-    if updatingPriority then return end
-    updatingPriority = true
-    if oldVal ~= nil then
-        for _, entry in ipairs(allPriorityDrops) do
-            if entry.drop ~= changedDrop and Options[entry.key].Value == newVal then
-                entry.drop:SetValue(oldVal)
-                break
-            end
-        end
-    end
-    updatingPriority = false
-end
-
-DungeonPriorityDrop:OnChanged(function(val) onPriorityChanged(DungeonPriorityDrop, val) end)
-GatePriorityDrop:OnChanged(function(val) onPriorityChanged(GatePriorityDrop, val) end)
-TrialEasyPriorityDrop:OnChanged(function(val) onPriorityChanged(TrialEasyPriorityDrop, val) end)
-TrialMediumPriorityDrop:OnChanged(function(val) onPriorityChanged(TrialMediumPriorityDrop, val) end)
-TombRaidPriorityDrop:OnChanged(function(val) onPriorityChanged(TombRaidPriorityDrop, val) end)
-SoulRaidPriorityDrop:OnChanged(function(val) onPriorityChanged(SoulRaidPriorityDrop, val) end)
-BeachDefensePriorityDrop:OnChanged(function(val) onPriorityChanged(BeachDefensePriorityDrop, val) end)
-CloverRaidPriorityDrop:OnChanged(function(val) onPriorityChanged(CloverRaidPriorityDrop, val) end)
-InfinityCastlePriorityDrop:OnChanged(function(val) onPriorityChanged(InfinityCastlePriorityDrop, val) end)
-TitanDefensePriorityDrop:OnChanged(function(val) onPriorityChanged(TitanDefensePriorityDrop, val) end)
-HeroDefensePriorityDrop:OnChanged(function(val) onPriorityChanged(HeroDefensePriorityDrop, val) end)
-TimelessRaidPriorityDrop:OnChanged(function(val) onPriorityChanged(TimelessRaidPriorityDrop, val) end)
-CursedRushPriorityDrop:OnChanged(function(val) onPriorityChanged(CursedRushPriorityDrop, val) end)
-KingCursesRushPriorityDrop:OnChanged(function(val) onPriorityChanged(KingCursesRushPriorityDrop, val) end)
-NinjaRaidPriorityDrop:OnChanged(function(val) onPriorityChanged(NinjaRaidPriorityDrop, val) end)
-SinsRaidPriorityDrop:OnChanged(function(val) onPriorityChanged(SinsRaidPriorityDrop, val) end)
-TrialHardPriorityDrop:OnChanged(function(val) onPriorityChanged(TrialHardPriorityDrop, val) end)
-PromotionPriorityDrop:OnChanged(function(val) onPriorityChanged(PromotionPriorityDrop, val) end)
-TrialInsanePriorityDrop:OnChanged(function(val) onPriorityChanged(TrialInsanePriorityDrop, val) end)
-OwlSuppressionPriorityDrop:OnChanged(function(val) onPriorityChanged(OwlSuppressionPriorityDrop, val) end)
-SanctuaryPastPriorityDrop:OnChanged(function(val) onPriorityChanged(SanctuaryPastPriorityDrop, val) end)
-SanctuaryPresentPriorityDrop:OnChanged(function(val) onPriorityChanged(SanctuaryPresentPriorityDrop, val) end)
-SanctuaryFuturePriorityDrop:OnChanged(function(val) onPriorityChanged(SanctuaryFuturePriorityDrop, val) end)
-ZabanRushPriorityDrop:OnChanged(function(val) onPriorityChanged(ZabanRushPriorityDrop, val) end)
-TowerPriorityDrop:OnChanged(function(val) onPriorityChanged(TowerPriorityDrop, val) end)
 end
 
 task.wait()
@@ -4586,7 +4892,18 @@ pcall(function()
         end
     end
     if #auto > 0 then
-        table.sort(auto, function(a, b) return a.world < b.world end)
+        table.sort(auto, function(a, b)
+            local aw = tonumber(tostring(a.world):match("^(%-?%d+)$")) or tonumber(tostring(a.world):match("^World(%-?%d+)$"))
+            local bw = tonumber(tostring(b.world):match("^(%-?%d+)$")) or tonumber(tostring(b.world):match("^World(%-?%d+)$"))
+            if aw and bw and aw ~= bw then return aw < bw end
+            if (aw ~= nil) ~= (bw ~= nil) then return aw ~= nil end
+            local an = tonumber(tostring(a.world):match("(%d+)$"))
+            local bn = tonumber(tostring(b.world):match("(%d+)$"))
+            local ap = tostring(a.world):gsub("%d+$", "")
+            local bp = tostring(b.world):gsub("%d+$", "")
+            if ap == bp and an and bn and an ~= bn then return an < bn end
+            return a.world < b.world
+        end)
         GACHA_LIST = auto
     end
 end)
@@ -4669,7 +4986,7 @@ end)
 
 Tabs.Gacha:AddSection("Player Passive")
 Tabs.Gacha:AddToggle("AutoRollPlayerPassive", { Title = "Auto Roll Player Passive", Description = "World 2", Default = false })
-Tabs.Gacha:AddDropdown("PlayerPassiveRarity", { Title = "Target Rarity", Values = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythical", "Secret", "Divine" }, Multi = false, Default = "Legendary" })
+Tabs.Gacha:AddDropdown("PlayerPassiveRarity", { Title = "Target Rarity", Values = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythical", "Secret", "Divine", "Astral" }, Multi = false, Default = "Legendary" })
 local PlayerPassiveStatus = Tabs.Gacha:AddParagraph({ Title = "Player Passive Status", Content = "Status: Idle" })
 
 local playerPassiveLib = nil
@@ -4728,6 +5045,415 @@ task.spawn(function()  -- player passive roll loop
         end)
     end
 end)
+
+do  -- Extra Passive Rollers: Grimoire (W22), Titan (W14), Shadow (W19), Primordial (W26)
+local EXTRA_PASSIVE_RARITIES = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythical", "Secret", "Divine", "Astral" }
+local epLib, epData = nil, nil
+local function epEnsure()
+    if epLib and epData then return true end
+    epLib, epData = acquireLibraryData()
+    return epLib ~= nil and epData ~= nil
+end
+local function epMeetsTarget(cfg, currentRarity, targetRarity)
+    if not currentRarity or not targetRarity then return false end
+    if currentRarity == targetRarity then return true end
+    if cfg and cfg.GetRarityIndex then
+        local cIdx = tonumber(cfg:GetRarityIndex(currentRarity))
+        local tIdx = tonumber(cfg:GetRarityIndex(targetRarity))
+        if cIdx and tIdx then return cIdx >= tIdx end
+    end
+    return false
+end
+
+-- Grimoire Passive (World 22)
+Tabs.Gacha:AddSection("Grimoire Passive")
+local GrimoirePassiveToggle = Tabs.Gacha:AddToggle("AutoRollGrimoirePassive", { Title = "Auto Roll Grimoire Passive", Description = "World 22", Default = false })
+Tabs.Gacha:AddDropdown("GrimoirePassiveSlots", { Title = "Slots", Values = { "Slot 1", "Slot 2" }, Multi = true, Default = {} })
+Tabs.Gacha:AddDropdown("GrimoirePassiveRarity", { Title = "Target Rarity", Values = EXTRA_PASSIVE_RARITIES, Multi = false, Default = "Legendary" })
+local GrimoirePassiveStatus = Tabs.Gacha:AddParagraph({ Title = "Grimoire Passive Status", Content = "Status: Idle" })
+local grimPassiveStop = false
+
+-- Titan Passive (World 14)
+Tabs.Gacha:AddSection("Titan Passive")
+local TitanPassiveToggle = Tabs.Gacha:AddToggle("AutoRollTitanPassive", { Title = "Auto Roll Titan Passive", Description = "World 14", Default = false })
+local TITAN_DISPLAYS, TITAN_DISPLAY_TO_ENTRY = {}, {}
+local applyTitanFilter
+Tabs.Gacha:AddInput("TitanPassiveSearch", { Title = "Search Titans", Placeholder = "Type a titan name...", Default = "", Callback = function(v)
+    if applyTitanFilter then applyTitanFilter(v) end
+end })
+local TitanPassivesDrop = Tabs.Gacha:AddDropdown("TitanPassiveTitans", { Title = "Titans", Values = { "Loading..." }, Multi = true, Default = {} })
+Tabs.Gacha:AddDropdown("TitanPassiveRarity", { Title = "Target Rarity", Values = EXTRA_PASSIVE_RARITIES, Multi = false, Default = "Legendary" })
+local TitanPassiveStatus = Tabs.Gacha:AddParagraph({ Title = "Titan Passive Status", Content = "Status: Idle" })
+local titanPassiveStop = false
+local function refreshTitanList()
+    TITAN_DISPLAYS, TITAN_DISPLAY_TO_ENTRY = {}, {}
+    pcall(function()
+        if not (epEnsure() and epData.Data) then return end
+        local active = epData.Data.ActiveTitans
+        local tc = epLib.getConfig("TitansConfig")
+        if type(active) ~= "table" then return end
+        for tKey, rarTable in pairs(active) do
+            if type(rarTable) ~= "table" then continue end
+            local tDef = tc and tc.GetTitan and tc:GetTitan(tKey)
+            for rarity, count in pairs(rarTable) do
+                count = tonumber(count) or 0
+                local iName = (tDef and tDef.Items and tDef.Items[rarity] and tDef.Items[rarity].Name) or tostring(tKey)
+                for idx = 1, count do
+                    local display = tostring(iName) .. " | " .. tostring(rarity) .. " | #" .. tostring(idx)
+                    TITAN_DISPLAY_TO_ENTRY[display] = { titanKey = tostring(tKey), rarity = tostring(rarity), index = idx }
+                    TITAN_DISPLAYS[#TITAN_DISPLAYS + 1] = display
+                end
+            end
+        end
+        table.sort(TITAN_DISPLAYS)
+    end)
+    setDropdownValues(TitanPassivesDrop, TITAN_DISPLAYS)
+    restoreDynamicDropdown("TitanPassiveTitans", TitanPassivesDrop)
+end
+applyTitanFilter = function(text)
+    text = tostring(text or ""):lower()
+    local filtered = {}
+    for _, display in ipairs(TITAN_DISPLAYS) do
+        if text == "" or string.find(string.lower(display), text, 1, true) then
+            filtered[#filtered + 1] = display
+        end
+    end
+    setDropdownValues(TitanPassivesDrop, filtered)
+end
+Tabs.Gacha:AddButton({
+    Title = "Refresh Titans",
+    Description = "",
+    Callback = function()
+        refreshTitanList()
+        if Options.TitanPassiveSearch and Options.TitanPassiveSearch.Value ~= "" then
+            applyTitanFilter(Options.TitanPassiveSearch.Value)
+        end
+        Fluent:Notify({ Title = "Titan Passive", Content = "Titan list refreshed!", Duration = 3 })
+    end
+})
+
+-- Shadow Passive (World 19)
+Tabs.Gacha:AddSection("Shadow Passive")
+local ShadowPassiveToggle = Tabs.Gacha:AddToggle("AutoRollShadowPassive", { Title = "Auto Roll Shadow Passive", Description = "World 19", Default = false })
+local SHADOW_DISPLAYS, SHADOW_DISPLAY_TO_ENTRY = {}, {}
+local applyShadowFilter
+Tabs.Gacha:AddInput("ShadowPassiveSearch", { Title = "Search Shadows", Placeholder = "Type a shadow name...", Default = "", Callback = function(v)
+    if applyShadowFilter then applyShadowFilter(v) end
+end })
+local ShadowPassivesDrop = Tabs.Gacha:AddDropdown("ShadowPassiveShadows", { Title = "Shadows", Values = { "Loading..." }, Multi = true, Default = {} })
+Tabs.Gacha:AddDropdown("ShadowPassiveRarity", { Title = "Target Rarity", Values = EXTRA_PASSIVE_RARITIES, Multi = false, Default = "Legendary" })
+local ShadowPassiveStatus = Tabs.Gacha:AddParagraph({ Title = "Shadow Passive Status", Content = "Status: Idle" })
+local shadowPassiveStop = false
+local function refreshShadowList()
+    SHADOW_DISPLAYS, SHADOW_DISPLAY_TO_ENTRY = {}, {}
+    pcall(function()
+        if not (epEnsure() and epData.Data) then return end
+        local copies = epData.Data.ShadowCopies
+        if type(copies) ~= "table" then return end
+        local sc = epLib.getConfig("ShadowsConfig")
+        local okSkin, skinUtil = pcall(epLib.getUtil, "SkinRarityUtil")
+        local seen = {}
+        for uid, copy in pairs(copies) do
+            if type(copy) ~= "table" or type(copy.ShadowKey) ~= "string" then continue end
+            if okSkin and skinUtil and skinUtil.IsSkinEntry and skinUtil.IsSkinEntry(copy) then continue end
+            local shKey = copy.ShadowKey
+            local shDef = sc and sc.GetShadow and sc:GetShadow(shKey)
+            local rarity = (shDef and shDef.Rarity) or shKey:match("::([^:]+)$") or "?"
+            local name = (shDef and shDef.Name) or shKey:gsub("::[^:]+$", "")
+            local display = tostring(name) .. " | " .. tostring(rarity)
+            local c = (seen[display] or 0) + 1
+            seen[display] = c
+            if c > 1 then display = display .. " (" .. c .. ")" end
+            SHADOW_DISPLAY_TO_ENTRY[display] = { uid = tostring(uid), shadowKey = shKey }
+            SHADOW_DISPLAYS[#SHADOW_DISPLAYS + 1] = display
+        end
+        table.sort(SHADOW_DISPLAYS)
+    end)
+    setDropdownValues(ShadowPassivesDrop, SHADOW_DISPLAYS)
+    restoreDynamicDropdown("ShadowPassiveShadows", ShadowPassivesDrop)
+end
+applyShadowFilter = function(text)
+    text = tostring(text or ""):lower()
+    local filtered = {}
+    for _, display in ipairs(SHADOW_DISPLAYS) do
+        if text == "" or string.find(string.lower(display), text, 1, true) then
+            filtered[#filtered + 1] = display
+        end
+    end
+    setDropdownValues(ShadowPassivesDrop, filtered)
+end
+Tabs.Gacha:AddButton({
+    Title = "Refresh Shadows",
+    Description = "",
+    Callback = function()
+        refreshShadowList()
+        if Options.ShadowPassiveSearch and Options.ShadowPassiveSearch.Value ~= "" then
+            applyShadowFilter(Options.ShadowPassiveSearch.Value)
+        end
+        Fluent:Notify({ Title = "Shadow Passive", Content = "Shadow list refreshed!", Duration = 3 })
+    end
+})
+
+-- Primordial Passive (World 26)
+Tabs.Gacha:AddSection("Primordial Passive")
+local PrimordialPassiveToggle = Tabs.Gacha:AddToggle("AutoRollPrimordialPassive", { Title = "Auto Roll Primordial Passive", Description = "World 26", Default = false })
+local PRIM_DISPLAYS, PRIM_DISPLAY_TO_ENTRY = {}, {}
+local applyPrimFilter
+Tabs.Gacha:AddInput("PrimordialPassiveSearch", { Title = "Search Primordials", Placeholder = "Type a primordial name...", Default = "", Callback = function(v)
+    if applyPrimFilter then applyPrimFilter(v) end
+end })
+local PrimPassivesDrop = Tabs.Gacha:AddDropdown("PrimordialPassivePrimordials", { Title = "Primordials", Values = { "Loading..." }, Multi = true, Default = {} })
+Tabs.Gacha:AddDropdown("PrimordialPassiveRarity", { Title = "Target Rarity", Values = EXTRA_PASSIVE_RARITIES, Multi = false, Default = "Legendary" })
+local PrimordialPassiveStatus = Tabs.Gacha:AddParagraph({ Title = "Primordial Passive Status", Content = "Status: Idle" })
+local primPassiveStop = false
+local function refreshPrimordialList()
+    PRIM_DISPLAYS, PRIM_DISPLAY_TO_ENTRY = {}, {}
+    pcall(function()
+        if not (epEnsure() and epData.Data) then return end
+        local copies = epData.Data.PrimordialCopies
+        if type(copies) ~= "table" then return end
+        local pc = epLib.getConfig("PrimordialsConfig")
+        local okSkin, skinUtil = pcall(epLib.getUtil, "SkinRarityUtil")
+        local seen = {}
+        for uid, copy in pairs(copies) do
+            if type(copy) ~= "table" or type(copy.DemonKey) ~= "string" then continue end
+            local demon = pc and pc.GetDemonByKey and pc:GetDemonByKey(copy.DemonKey)
+            if okSkin and skinUtil and skinUtil.IsSkinEntry and (skinUtil.IsSkinEntry(copy) or (demon and skinUtil.IsSkinEntry(demon))) then continue end
+            local name = (demon and demon.Name) or copy.DemonKey
+            local rarity = (demon and demon.Rarity) or copy.Rarity or "?"
+            local display = tostring(name) .. " | " .. tostring(rarity)
+            local c = (seen[display] or 0) + 1
+            seen[display] = c
+            if c > 1 then display = display .. " (" .. c .. ")" end
+            PRIM_DISPLAY_TO_ENTRY[display] = { uid = tostring(uid), demonKey = copy.DemonKey }
+            PRIM_DISPLAYS[#PRIM_DISPLAYS + 1] = display
+        end
+        table.sort(PRIM_DISPLAYS)
+    end)
+    setDropdownValues(PrimPassivesDrop, PRIM_DISPLAYS)
+    restoreDynamicDropdown("PrimordialPassivePrimordials", PrimPassivesDrop)
+end
+applyPrimFilter = function(text)
+    text = tostring(text or ""):lower()
+    local filtered = {}
+    for _, display in ipairs(PRIM_DISPLAYS) do
+        if text == "" or string.find(string.lower(display), text, 1, true) then
+            filtered[#filtered + 1] = display
+        end
+    end
+    setDropdownValues(PrimPassivesDrop, filtered)
+end
+Tabs.Gacha:AddButton({
+    Title = "Refresh Primordials",
+    Description = "",
+    Callback = function()
+        refreshPrimordialList()
+        if Options.PrimordialPassiveSearch and Options.PrimordialPassiveSearch.Value ~= "" then
+            applyPrimFilter(Options.PrimordialPassiveSearch.Value)
+        end
+        Fluent:Notify({ Title = "Primordial Passive", Content = "Primordial list refreshed!", Duration = 3 })
+    end
+})
+
+task.spawn(function()  -- extra passives: data & lists
+    if setthreadidentity then pcall(setthreadidentity, 8) end
+    while task.wait(1) do
+        if epEnsure() and epData and epData.Ready then break end
+    end
+    refreshTitanList()
+    refreshShadowList()
+    refreshPrimordialList()
+end)
+
+local epLastFire = {}
+task.spawn(function()  -- extra passives: roll loop
+    if setthreadidentity then pcall(setthreadidentity, 8) end
+    while task.wait(0.2) do
+        if isMultiplayerPaused() then continue end
+        if Options.AutoPromotion and Options.AutoPromotion.Value then continue end
+
+        if grimPassiveStop then
+            grimPassiveStop = false
+            pcall(function() GrimoirePassiveToggle:SetValue(false) end)
+            Fluent:Notify({ Title = "Grimoire Passive", Content = "Selected slots reached target rarity!", Duration = 5 })
+        end
+        if titanPassiveStop then
+            titanPassiveStop = false
+            pcall(function() TitanPassiveToggle:SetValue(false) end)
+            Fluent:Notify({ Title = "Titan Passive", Content = "Selected titans reached target rarity!", Duration = 5 })
+        end
+        if shadowPassiveStop then
+            shadowPassiveStop = false
+            pcall(function() ShadowPassiveToggle:SetValue(false) end)
+            Fluent:Notify({ Title = "Shadow Passive", Content = "Selected shadows reached target rarity!", Duration = 5 })
+        end
+        if primPassiveStop then
+            primPassiveStop = false
+            pcall(function() PrimordialPassiveToggle:SetValue(false) end)
+            Fluent:Notify({ Title = "Primordial Passive", Content = "Selected primordials reached target rarity!", Duration = 5 })
+        end
+
+        if not (epEnsure() and epData and epData.Ready and epData.Data) then continue end
+        local d = epData.Data
+
+        -- 1. Grimoire Passive
+        if Options.AutoRollGrimoirePassive and Options.AutoRollGrimoirePassive.Value then
+            local sel = selectedMultiValues(Options.GrimoirePassiveSlots and Options.GrimoirePassiveSlots.Value)
+            local target = Options.GrimoirePassiveRarity and Options.GrimoirePassiveRarity.Value
+            local tok = tonumber(d.GrimoirePassiveToken) or 0
+            if #sel > 0 and target and tok > 0 then
+                pcall(function()
+                    local gpc = epLib.getConfig("GrimoirePassiveConfig")
+                    local gu = epLib.getUtil("GrimoireStateUtil")
+                    local activeSlots = gu and gu.NormalizeSlots and gu.NormalizeSlots(d.ActiveGrimoires and d.ActiveGrimoires.World7)
+                    local candidates = {}
+                    for _, lbl in ipairs(sel) do
+                        local sk = (lbl == "Slot 1" and "Slot1") or (lbl == "Slot 2" and "Slot2")
+                        if sk and activeSlots and type(activeSlots[sk]) == "string" then
+                            local pas = gu.GetSlotPassive(d.GrimoirePassives, "World7", sk)
+                            local curRar = type(pas) == "table" and pas.Rarity or nil
+                            if not epMeetsTarget(gpc, curRar, target) then
+                                candidates[#candidates + 1] = sk
+                            end
+                        end
+                    end
+                    if #candidates == 0 then
+                        if activeSlots then grimPassiveStop = true end
+                        UiBus.set(GrimoirePassiveStatus, "Status: Target rarity reached")
+                    else
+                        local sk = candidates[math.random(1, #candidates)]
+                        UiBus.set(GrimoirePassiveStatus, "Status: Rolling " .. tostring(sk) .. " (" .. tostring(target) .. ")...")
+                        local rb = Bridges.get("GrimoirePassiveRollRequest")
+                        if rb and tick() - (epLastFire.Grimoire or 0) >= 0.55 then
+                            epLastFire.Grimoire = tick()
+                            rb:Fire({ SystemKey = (gpc and gpc.SystemKey) or "World22", GrimoireKey = "World7", SlotKey = sk, Auto = false })
+                        end
+                    end
+                end)
+            elseif Options.AutoRollGrimoirePassive.Value and tok <= 0 then
+                UiBus.set(GrimoirePassiveStatus, "Status: Out of GrimoirePassiveToken")
+            end
+        end
+
+        -- 2. Titan Passive
+        if Options.AutoRollTitanPassive and Options.AutoRollTitanPassive.Value then
+            local sel = selectedMultiValues(Options.TitanPassiveTitans and Options.TitanPassiveTitans.Value)
+            local target = Options.TitanPassiveRarity and Options.TitanPassiveRarity.Value
+            local tok = tonumber(d.TitanPassiveToken) or 0
+            if #sel > 0 and target and tok > 0 then
+                pcall(function()
+                    local tpc = epLib.getConfig("TitanPassiveConfig")
+                    local candidates = {}
+                    for _, display in ipairs(sel) do
+                        local entry = TITAN_DISPLAY_TO_ENTRY[display]
+                        if entry and tpc and tpc.BuildKey then
+                            local key = tpc:BuildKey(entry.titanKey, entry.rarity, entry.index)
+                            local pas = d.TitanPassives and d.TitanPassives[key]
+                            if type(pas) == "string" and tpc.GetPassiveById then pas = tpc:GetPassiveById(pas) end
+                            local curRar = type(pas) == "table" and pas.Rarity or nil
+                            if not epMeetsTarget(tpc, curRar, target) then
+                                candidates[#candidates + 1] = entry
+                            end
+                        end
+                    end
+                    if #candidates == 0 then
+                        titanPassiveStop = true
+                        UiBus.set(TitanPassiveStatus, "Status: Target rarity reached")
+                    else
+                        local entry = candidates[math.random(1, #candidates)]
+                        UiBus.set(TitanPassiveStatus, "Status: Rolling " .. tostring(entry.titanKey) .. " (" .. tostring(target) .. ")...")
+                        local rb = Bridges.get("TitanPassiveRollRequest")
+                        if rb and tick() - (epLastFire.Titan or 0) >= 0.55 then
+                            epLastFire.Titan = tick()
+                            rb:Fire({ SystemKey = (tpc and tpc.SystemKey) or "World14", TitanKey = entry.titanKey, Rarity = entry.rarity, Index = entry.index, Auto = false })
+                        end
+                    end
+                end)
+            elseif Options.AutoRollTitanPassive.Value and tok <= 0 then
+                UiBus.set(TitanPassiveStatus, "Status: Out of TitanPassiveToken")
+            end
+        end
+
+        -- 3. Shadow Passive
+        if Options.AutoRollShadowPassive and Options.AutoRollShadowPassive.Value then
+            local sel = selectedMultiValues(Options.ShadowPassiveShadows and Options.ShadowPassiveShadows.Value)
+            local target = Options.ShadowPassiveRarity and Options.ShadowPassiveRarity.Value
+            local tok = tonumber(d.ShadowPassiveToken) or 0
+            if #sel > 0 and target and tok > 0 then
+                pcall(function()
+                    local spc = epLib.getConfig("ShadowPassiveConfig")
+                    local candidates = {}
+                    for _, display in ipairs(sel) do
+                        local entry = SHADOW_DISPLAY_TO_ENTRY[display]
+                        local copy = entry and d.ShadowCopies and d.ShadowCopies[entry.uid]
+                        if copy then
+                            local pas = copy.Passive
+                            if type(pas) == "string" and spc and spc.GetPassiveById then pas = spc:GetPassiveById(pas)
+                            elseif type(pas) == "table" and not pas.Rarity and pas.Id and spc and spc.GetPassiveById then pas = spc:GetPassiveById(tostring(pas.Id)) end
+                            local curRar = type(pas) == "table" and pas.Rarity or nil
+                            if not epMeetsTarget(spc, curRar, target) then
+                                candidates[#candidates + 1] = entry
+                            end
+                        end
+                    end
+                    if #candidates == 0 then
+                        shadowPassiveStop = true
+                        UiBus.set(ShadowPassiveStatus, "Status: Target rarity reached")
+                    else
+                        local entry = candidates[math.random(1, #candidates)]
+                        UiBus.set(ShadowPassiveStatus, "Status: Rolling " .. tostring(entry.shadowKey) .. " (" .. tostring(target) .. ")...")
+                        local rb = Bridges.get("ShadowPassiveRollRequest")
+                        if rb and tick() - (epLastFire.Shadow or 0) >= 0.55 then
+                            epLastFire.Shadow = tick()
+                            rb:Fire({ SystemKey = (spc and spc.SystemKey) or "World19", Uid = entry.uid, Auto = false })
+                        end
+                    end
+                end)
+            elseif Options.AutoRollShadowPassive.Value and tok <= 0 then
+                UiBus.set(ShadowPassiveStatus, "Status: Out of ShadowPassiveToken")
+            end
+        end
+
+        -- 4. Primordial Passive
+        if Options.AutoRollPrimordialPassive and Options.AutoRollPrimordialPassive.Value then
+            local sel = selectedMultiValues(Options.PrimordialPassivePrimordials and Options.PrimordialPassivePrimordials.Value)
+            local target = Options.PrimordialPassiveRarity and Options.PrimordialPassiveRarity.Value
+            local tok = tonumber(d.PrimordialPassiveToken) or 0
+            if #sel > 0 and target and tok > 0 then
+                pcall(function()
+                    local ppc = epLib.getConfig("PrimordialPassiveConfig")
+                    local candidates = {}
+                    for _, display in ipairs(sel) do
+                        local entry = PRIM_DISPLAY_TO_ENTRY[display]
+                        local copy = entry and d.PrimordialCopies and d.PrimordialCopies[entry.uid]
+                        if copy and ppc then
+                            local pas = ppc.GetCopyPassive and ppc:GetCopyPassive(copy)
+                            local curRar = type(pas) == "table" and pas.Rarity or nil
+                            if not epMeetsTarget(ppc, curRar, target) then
+                                candidates[#candidates + 1] = entry
+                            end
+                        end
+                    end
+                    if #candidates == 0 then
+                        primPassiveStop = true
+                        UiBus.set(PrimordialPassiveStatus, "Status: Target rarity reached")
+                    else
+                        local entry = candidates[math.random(1, #candidates)]
+                        UiBus.set(PrimordialPassiveStatus, "Status: Rolling " .. tostring(entry.demonKey) .. " (" .. tostring(target) .. ")...")
+                        local rb = Bridges.get("PrimordialPassiveRollRequest")
+                        if rb and tick() - (epLastFire.Primordial or 0) >= 0.55 then
+                            epLastFire.Primordial = tick()
+                            rb:Fire({ SystemKey = (ppc and ppc.SystemKey) or "World26", Uid = entry.uid, Auto = false })
+                        end
+                    end
+                end)
+            elseif Options.AutoRollPrimordialPassive.Value and tok <= 0 then
+                UiBus.set(PrimordialPassiveStatus, "Status: Out of PrimordialPassiveToken")
+            end
+        end
+    end
+end)
+end
 
 end
 
@@ -5119,7 +5845,7 @@ local lastWorldChange = { world = nil, t = 0 }
 local function changeWorld(worldNum, waitTime)
     worldNum = tonumber(worldNum)
     local vc = LocalPlayer:GetAttribute("VisibilityContext")
-    local cur = vc and tonumber(tostring(vc):match("World:(%d+)"))
+    local cur = vc and tonumber(tostring(vc):match("World:(-?%d+)"))
     if not worldNum or cur == worldNum then return end
     if lastWorldChange.world == worldNum and tick() - lastWorldChange.t < 3 then return end
     lastWorldChange.world = worldNum
@@ -5138,7 +5864,7 @@ local function changeWorld(worldNum, waitTime)
     waitForTeleportComplete()
     task.wait(waitTime or 0.5)
     local vc2 = LocalPlayer:GetAttribute("VisibilityContext")
-    local after = vc2 and tonumber(tostring(vc2):match("World:(%d+)"))
+    local after = vc2 and tonumber(tostring(vc2):match("World:(-?%d+)"))
     if after ~= worldNum then lastWorldChange.t = 0 end
 end
 
@@ -5401,16 +6127,16 @@ end
 local function worldCount()
     local wc = questLibrary and questLibrary.getConfig("WorldConfig")
     if wc and type(wc.Worlds) == "table" and #wc.Worlds > 0 then return #wc.Worlds end
-    return 17
+    return 28
 end
 
 function checkWorldUnlocked(worldNum, data, lib)
     worldNum = tonumber(worldNum)
-    if not worldNum or worldNum <= 1 then return true end
+    if not worldNum or worldNum == 0 or worldNum == 1 then return true end
     if not data or not data.Data then return false end
     local ok, res = pcall(function()
         local wc = lib and lib.getConfig and lib.getConfig("WorldConfig")
-        if wc then return wc:IsUnlocked(worldNum, data) end
+        if wc then return wc:IsUnlocked(worldNum, data.Data) == true or wc:IsUnlocked(worldNum, data) == true end
         return nil
     end)
     if ok and res == true then return true end
@@ -6247,7 +6973,7 @@ Tabs.Pets:AddToggle("AutoEquipBestPet", { Title = "Auto Equip Best Pet", Descrip
 
 Tabs.Pets:AddSection("Pet Passives")
 
-local PET_RARITIES = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythical", "Secret", "Divine" }
+local PET_RARITIES = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythical", "Secret", "Divine", "Astral" }
 local PET_ENTRIES = {}
 local PET_DISPLAYS = {}
 local PET_DISPLAY_TO_ENTRY = {}
@@ -6450,8 +7176,18 @@ end
 
 do
 local function initSwordsUI()
-local SWORD_WORLD_VALUES = { "World 0 - Swords", "World 8 - Summer Swords" }
-local SWORD_WORLD_TO_KEY = { ["World 0 - Swords"] = "World0", ["World 8 - Summer Swords"] = "World8" }
+local SWORD_WORLD_VALUES = {
+    "World 0 - Swords",
+    "World 8 - Summer Swords",
+    "World 19 - Sword Banner 3",
+    "Halloween - Halloween Swords",
+}
+local SWORD_WORLD_TO_KEY = {
+    ["World 0 - Swords"] = "World0",
+    ["World 8 - Summer Swords"] = "World8",
+    ["World 19 - Sword Banner 3"] = "World19",
+    ["Halloween - Halloween Swords"] = "Halloween1",
+}
 
 Tabs.Swords:AddSection("Sword Rolls")
 Tabs.Swords:AddToggle("AutoRollSwords", { Title = "Auto Roll Swords", Description = "", Default = false })
@@ -6520,7 +7256,7 @@ end })
 local SWORD_ENTRIES = {}
 local SWORD_DISPLAYS = {}
 local SWORD_DISPLAY_TO_ENTRY = {}
-local SWORD_RARITIES = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythical", "Secret", "Divine" }
+local SWORD_RARITIES = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythical", "Secret", "Divine", "Astral" }
 local SwordPassivesDrop = Tabs.Swords:AddDropdown("SwordPassiveSwords", { Title = "Swords", Values = { "Loading..." }, Multi = true, Default = {} })
 Tabs.Swords:AddDropdown("SwordPassiveRarity", { Title = "Target Rarity", Values = SWORD_RARITIES, Multi = false, Default = "Legendary" })
 
@@ -6743,15 +7479,16 @@ task.spawn(function()  -- teleport: tab buttons
     local teleportBuilt = false
     while task.wait(0.5) do
         if teleportBuilt then break end
+        if not STATIC_UI_READY then continue end
         if not promoEnsureLibrary() then continue end
         if not promoPlayerData.Ready then continue end
         pcall(function()
             local wc = promoLibrary.getConfig("WorldConfig")
             local worlds = wc and wc:GetAllWorlds()
-            if type(worlds) ~= "table" or #worlds == 0 then return end
-            for i = 0, #worlds do
+            local worldNums = sortedWorldKeys(worlds)
+            if #worldNums == 0 then return end
+            for _, i in ipairs(worldNums) do
                 local w = worlds[i]
-                if w == nil then continue end
                 local name = type(w) == "table" and (w.Name or w.Key or tostring(i)) or tostring(w)
                 Tabs.Teleport:AddButton({
                     Title = tostring(name) .. " (World " .. tostring(i) .. ")",
@@ -6879,42 +7616,47 @@ task.spawn(function()  -- systems: tab buttons
     local systemsBuilt = false
     while task.wait(0.5) do
         if systemsBuilt then break end
+        if not STATIC_UI_READY then continue end
         if not promoEnsureLibrary() then continue end
         if not promoPlayerData.Ready then continue end
         pcall(function()
             local wc = promoLibrary.getConfig("WorldConfig")
             local worlds = wc and wc:GetAllWorlds()
-            if type(worlds) ~= "table" or #worlds == 0 then return end
-            for i = 0, #worlds do
-                if worlds[i] == nil then continue end
+            local worldNums = sortedWorldKeys(worlds)
+            if #worldNums == 0 then return end
+            for _, i in ipairs(worldNums) do
                 local w = worlds[i]
                 local entry = wc:GetWorld(i)
                 local name = (entry and entry.Name) or (type(w) == "table" and (w.Name or w.Key) or tostring(w)) or ("World " .. i)
                 Tabs.Systems:AddSection(tostring(name) .. " (World " .. tostring(i) .. ")")
                 if entry and entry.Systems then
-                    for sysKey, sysDef in pairs(entry.Systems) do
-                        if sysKey ~= "WorldQuest" then
-                            local sysType = (type(sysDef) == "table" and sysDef.Type) or sysKey
-                            local title = prettifySystemName(sysKey)
-                            local btn = Tabs.Systems:AddButton({
-                                Title = title,
-                                Callback = (function(wn, st, ek)
-                                    return function()
-                                        pcall(function()
-                                            local tc = require(ReplicatedStorage.SimpleWorld.Library.Client.TeleportController)
-                                            if tc and tc.OpenRemoteSystem then
-                                                tc:OpenRemoteSystem(wn, st, ek)
-                                            end
-                                        end)
-                                    end
-                                end)(i, sysType, sysKey),
-                            })
-                            local baseColor = nil
-                            if btn and btn.Frame then
-                                baseColor = btn.Frame.BackgroundColor3
-                            end
-                            table.insert(systemButtons, { btn = btn, world = i, sysType = sysType, sysKey = sysKey, title = title, baseColor = baseColor })
+                    local sysKeys = {}
+                    for sysKey in pairs(entry.Systems) do
+                        if sysKey ~= "WorldQuest" then table.insert(sysKeys, sysKey) end
+                    end
+                    table.sort(sysKeys, function(a, b) return tostring(a) < tostring(b) end)
+                    for _, sysKey in ipairs(sysKeys) do
+                        local sysDef = entry.Systems[sysKey]
+                        local sysType = (type(sysDef) == "table" and sysDef.Type) or sysKey
+                        local title = prettifySystemName(sysKey)
+                        local btn = Tabs.Systems:AddButton({
+                            Title = title,
+                            Callback = (function(wn, st, ek)
+                                return function()
+                                    pcall(function()
+                                        local tc = require(ReplicatedStorage.SimpleWorld.Library.Client.TeleportController)
+                                        if tc and tc.OpenRemoteSystem then
+                                            tc:OpenRemoteSystem(wn, st, ek)
+                                        end
+                                    end)
+                                end
+                            end)(i, sysType, sysKey),
+                        })
+                        local baseColor = nil
+                        if btn and btn.Frame then
+                            baseColor = btn.Frame.BackgroundColor3
                         end
+                        table.insert(systemButtons, { btn = btn, world = i, sysType = sysType, sysKey = sysKey, title = title, baseColor = baseColor })
                     end
                 end
             end
@@ -7045,23 +7787,6 @@ task.spawn(function()  -- loadout: farm hooks
     end
 end)
 
-local function reloadSavedConfig()
-    pcall(function()
-        if not (SaveManager and SaveManager.Load) then return end
-        local name = SaveManager.AutoSaveConfigName or "__autosave"
-        local opts = SaveManager.GetOptions and SaveManager:GetOptions()
-        if type(opts) == "table" and opts.autoload then
-            name = opts.autoload
-        end
-        SaveManager:Load(name)
-    end)
-    pcall(function()
-        if SaveManager and SaveManager.SetupAutoSaveHooks then
-            SaveManager:SetupAutoSaveHooks()
-        end
-    end)
-end
-
 local upgradeEls = {}
 local shopEls = {}
 local upgLastFire = {}
@@ -7107,12 +7832,15 @@ task.spawn(function()  -- upgrades: tab buttons
     local upgBuilt = false
     while task.wait(0.5) do
         if upgBuilt then break end
+        if not STATIC_UI_READY then continue end
         if not promoEnsureLibrary() then continue end
         if not promoPlayerData.Ready then continue end
         pcall(function()
             local wc = promoLibrary.getConfig("WorldConfig")
             local u1cfg = promoLibrary.getConfig("UpgradesConfig")
             local u2cfg = promoLibrary.getConfig("Upgrades2Config")
+            local okEu, euCfg = pcall(promoLibrary.getConfig, "EternityUpgradesConfig")
+            if not okEu then euCfg = nil end
             local found = {}
             local function addSystem(wn, sysKeyEntry, cfg, bridge, levelsKey)
                 local sk = wc:GetSystemKey(wn, sysKeyEntry)
@@ -7130,12 +7858,8 @@ task.spawn(function()  -- upgrades: tab buttons
                     sysDef = sysDef,
                 })
             end
-            local wMax = 14
-            pcall(function()
-                local all = wc:GetAllWorlds()
-                if type(all) == "table" then wMax = #all end
-            end)
-            for wn = 0, wMax do
+            local allWorlds = wc:GetAllWorlds()
+            for _, wn in ipairs(sortedWorldKeys(allWorlds)) do
                 local w = wc:GetWorld(wn)
                 if not w or type(w.Systems) ~= "table" then continue end
                 for k, v in pairs(w.Systems) do
@@ -7147,6 +7871,17 @@ task.spawn(function()  -- upgrades: tab buttons
                         addSystem(wn, k, u2cfg, "Upgrades2Request", "Upgrades2Levels")
                     end
                 end
+            end
+            if type(euCfg) == "table" and type(euCfg.Upgrades) == "table" then
+                table.insert(found, {
+                    sysKey = "EternityUpgrades",
+                    worldId = tonumber(euCfg.WorldId) or 28,
+                    cfgName = "EternityUpgradesConfig",
+                    bridge = "EternityUpgradeBuy",
+                    levelsKey = "EternityHotel",
+                    sysLabel = "Eternity Upgrades",
+                    sysDef = euCfg,
+                })
             end
             local byWorld = {}
             for _, sys in ipairs(found) do
@@ -7168,7 +7903,7 @@ task.spawn(function()  -- upgrades: tab buttons
                         labelToKey[dn] = uk
                     end
                     table.sort(labels)
-                    local keyPrefix = (sys.cfgName == "Upgrades2Config" and "Upg2" or "Upg") .. tostring(sys.sysKey)
+                    local keyPrefix = (sys.cfgName == "Upgrades2Config" and "Upg2" or (sys.cfgName == "EternityUpgradesConfig" and "UpgEternity" or "Upg")) .. tostring(sys.cfgName == "EternityUpgradesConfig" and "" or sys.sysKey)
                     local dd = Tabs.Upgrades:AddDropdown(keyPrefix .. "Dd", { Title = sys.sysLabel, Values = labels, Multi = true, Default = {} })
                     local tg = Tabs.Upgrades:AddToggle(keyPrefix .. "Auto", { Title = "Auto " .. sys.sysLabel, Default = false })
                     table.insert(upgradeEls, { sys = sys, dropdown = dd, toggle = tg, labels = labels, labelToKey = labelToKey, sysDef = sys.sysDef })
@@ -7203,19 +7938,40 @@ task.spawn(function()  -- shop: tab buttons
     local shopBuilt = false
     while task.wait(0.5) do
         if shopBuilt then break end
+        if not STATIC_UI_READY then continue end
         if not promoEnsureLibrary() then continue end
         if not promoPlayerData.Ready then continue end
         pcall(function()
-            local mc = promoLibrary.getConfig("MerchantConfig")
-            local allShops = getAllShops(mc)
-            if not allShops then return end
             local shops = {}
-            for k, v in pairs(allShops) do
-                if type(v) == "table" and v.Products then
-                    table.insert(shops, { shopKey = k, worldId = tonumber(v.WorldId) or 0, def = v })
+            local function collectShopCfg(cfgName, bridgeName, prefix)
+                local okc, cfg = pcall(promoLibrary.getConfig, cfgName)
+                if not (okc and type(cfg) == "table") then return end
+                local map = (type(cfg.Shops) == "table" and cfg.Shops)
+                    or (cfg.GetAllShops and cfg:GetAllShops())
+                    or getAllShops(cfg)
+                if type(map) ~= "table" then return end
+                for k, v in pairs(map) do
+                    if type(v) == "table" and v.Products then
+                        local wid = tonumber(v.WorldId)
+                        if wid == nil then wid = tonumber(tostring(k):match("(%-?%d+)")) or 0 end
+                        table.insert(shops, {
+                            shopKey = tostring(k),
+                            worldId = wid,
+                            def = v,
+                            bridgeName = bridgeName,
+                            keyPrefix = prefix .. tostring(k),
+                        })
+                    end
                 end
             end
-            table.sort(shops, function(a, b) return a.worldId < b.worldId end)
+            collectShopCfg("MerchantConfig", "MerchantBuy", "Shop")
+            collectShopCfg("TrialShopConfig", "TrialShopBuy", "ShopTrial_")
+            collectShopCfg("DefenseShopConfig", "DefenseShopBuy", "ShopDefense_")
+            if #shops == 0 then return end
+            table.sort(shops, function(a, b)
+                if a.worldId ~= b.worldId then return a.worldId < b.worldId end
+                return a.keyPrefix < b.keyPrefix
+            end)
             for _, shop in ipairs(shops) do
                 local def = shop.def
                 local labels, labelToId = {}, {}
@@ -7236,9 +7992,8 @@ task.spawn(function()  -- shop: tab buttons
                 end
                 table.sort(labels)
                 Tabs.Shop:AddSection(tostring(def.Name or prettifySystemName(shop.shopKey)) .. " (World " .. tostring(shop.worldId) .. ")")
-                local keyPrefix = "Shop" .. tostring(shop.shopKey)
-                local dd = Tabs.Shop:AddDropdown(keyPrefix .. "Dd", { Title = "Products", Values = labels, Multi = true, Default = {} })
-                local tg = Tabs.Shop:AddToggle(keyPrefix .. "Auto", { Title = "Auto Buy", Default = false })
+                local dd = Tabs.Shop:AddDropdown(shop.keyPrefix .. "Dd", { Title = "Products", Values = labels, Multi = true, Default = {} })
+                local tg = Tabs.Shop:AddToggle(shop.keyPrefix .. "Auto", { Title = "Auto Buy", Default = false })
                 table.insert(shopEls, { shop = shop, dropdown = dd, toggle = tg, labels = labels, labelToId = labelToId, def = def })
             end
             task.wait()
@@ -7332,6 +8087,13 @@ task.spawn(function()  -- upgrades: auto level loop
                     if not st.can then continue end
                     bal = st.current
                     cost = st.required
+                elseif el.sys.cfgName == "EternityUpgradesConfig" then
+                    local eh = (liveBalance and liveBalance.EternityHotel) or (promoPlayerData and promoPlayerData.Data and promoPlayerData.Data.EternityHotel)
+                    local lvls = type(eh) == "table" and eh.Upgrades or nil
+                    level = (type(lvls) == "table" and cfg.GetLevel and tonumber(cfg.GetLevel(lvls, uk))) or (type(lvls) == "table" and tonumber(lvls[uk])) or 0
+                    local cObj = cfg.GetCost and cfg.GetCost(uk, level)
+                    cost = cObj ~= nil and parsePrice(tostring(cObj)) or nil
+                    bal = getUpgradeBalance(el)
                 else
                     local lvls = liveBalance and liveBalance[el.sys.levelsKey]
                     if type(lvls) == "table" and type(lvls[el.sys.sysKey]) == "table" then
@@ -7357,7 +8119,13 @@ task.spawn(function()  -- upgrades: auto level loop
                 if upgNextIdx[instKey] > #sel then upgNextIdx[instKey] = 1 end
                 pcall(function()
                     local b = Bridges.get(el.sys.bridge)
-                    if b then b:Fire(el.sys.sysKey, uk) end
+                    if b then
+                        if el.sys.cfgName == "EternityUpgradesConfig" then
+                            b:Fire(uk, "One")
+                        else
+                            b:Fire(el.sys.sysKey, uk)
+                        end
+                    end
                 end)
                 fired = true
                 break
@@ -7383,7 +8151,8 @@ task.spawn(function()  -- shop: auto buy
             local currency = el.def.Currency and el.def.Currency.ItemId
             local bal = getBalance(currency)
             local now = tick()
-            local startIdx = shopNextIdx[el.shop.shopKey] or 1
+            local uid = el.shop.keyPrefix or el.shop.shopKey
+            local startIdx = shopNextIdx[uid] or 1
             if startIdx > #sel then startIdx = 1 end
             local bought = false
             for step = 0, #sel - 1 do
@@ -7401,13 +8170,13 @@ task.spawn(function()  -- shop: auto buy
                 if price == nil then continue end
                 local cost = parsePrice(price)
                 if cost <= 0 or cost > bal then continue end
-                local fireKey = el.shop.shopKey .. "_" .. tostring(pid)
+                local fireKey = tostring(uid) .. "_" .. tostring(pid)
                 if (shopLastFire[fireKey] or 0) > now - 1 then continue end
                 shopLastFire[fireKey] = now
-                shopNextIdx[el.shop.shopKey] = idx + 1
-                if shopNextIdx[el.shop.shopKey] > #sel then shopNextIdx[el.shop.shopKey] = 1 end
+                shopNextIdx[uid] = idx + 1
+                if shopNextIdx[uid] > #sel then shopNextIdx[uid] = 1 end
                 pcall(function()
-                    local b = Bridges.get("MerchantBuy")
+                    local b = Bridges.get(el.shop.bridgeName or "MerchantBuy")
                     if b then b:Fire(el.shop.shopKey, pid, 1) end
                 end)
                 bought = true
@@ -7547,7 +8316,7 @@ local function promoKillMobs(targets, worldNum)
     return true
 end
 
-local function promoKillMob(mobName, worldNum, mobId)
+function promoKillMob(mobName, worldNum, mobId)
     return promoKillMobs({ { mob = mobName, id = mobId } }, worldNum)
 end
 
@@ -7582,6 +8351,49 @@ local function buildModeAliases()
         local fc = lib.getConfig("DefenseConfig")
         for _, f in pairs(fc:GetAllDefenses()) do
             if type(f) == "table" then add(f.AchievementModeKey, f.Name) end
+        end
+        local bc = lib.getConfig("BossRushConfig")
+        local rushes = bc and bc.GetAllRushes and bc:GetAllRushes()
+        if type(rushes) == "table" then
+            for rk, rv in pairs(rushes) do
+                if type(rv) == "table" and type(rv.Modes) == "table" then
+                    for mk, mv in pairs(rv.Modes) do
+                        if type(mv) == "table" then
+                            local mid = tostring(mv.Id or mk)
+                            local dispName = tostring(mv.Name or (rv.Name .. " " .. mid))
+                            add(tostring(rk) .. "_" .. mid, dispName)
+                            if mid == "V1" then add(rk, dispName) end
+                        end
+                    end
+                end
+            end
+        end
+        local twc = lib.getConfig("TowerConfig")
+        local towers = twc and twc.GetAllTowers and twc:GetAllTowers()
+        if type(towers) == "table" then
+            for k, v in pairs(towers) do
+                if type(v) == "table" then
+                    add(v.ProgressGamemodeKey or v.Name, v.Name)
+                    add(k, v.Name)
+                    add(discSlug(v.Name or k), v.Name)
+                end
+            end
+        end
+        local eh = lib.getConfig("EternityHotelConfig")
+        if type(eh) == "table" then
+            add("EternityHotel", eh.Name or "Eternity Hotel")
+            add("Eternity Hotel", eh.Name or "Eternity Hotel")
+        end
+        local ne = lib.getConfig("NinjaExamConfig")
+        if type(ne) == "table" and ne.GetLadderKeys then
+            for _, lk in ipairs(ne:GetLadderKeys()) do
+                local ld = ne.GetLadder and ne:GetLadder(lk)
+                add(lk, ld and ld.Name or lk)
+            end
+        end
+        local rt = lib.getConfig("RagnarokTournamentConfig")
+        if type(rt) == "table" then
+            add("RagnarokTournament", rt.Name or "Ragnarok Tournament")
         end
     end)
 end
@@ -7656,6 +8468,8 @@ local PROMO_MODE_FROM_STATE = {
 }
 
 function discApplyTables()
+    PROMO_MODE_LOOKUP = nil
+    PROMO_MODE_ALIASES = nil
     for _, e in ipairs(DISCOVERED) do
         MODE_BY_ID[e.id] = e
         GAMEMODE_MODES[e.name] = { fire = e.fireFn, world = e.world, auto = e.auto, leave = e.leave, value = e.value }
@@ -7768,7 +8582,9 @@ local function promoGetSideQuestProgress()
 end
 
 local MERCHANT_ITEMS = {
-    { shopKey = "Merchant", productId = "Yoshino",   price = 5000,     currency = "TimelessCoin", world = 0 }
+    { shopKey = "Merchant", productId = "Yoshino",   price = 5000,    currency = "TimelessCoin", world = 0 },
+    { shopKey = "World7",   productId = "AstaArmor", price = 125000,  currency = "CloverCoin",   world = 7 },
+    { shopKey = "World8",   productId = "Snail",     price = 1000000, currency = "SummerCoin",   world = 8 },
 }
 
 local function promoGetMissingAccessories()
@@ -7788,18 +8604,16 @@ local function promoGetMissingAccessories()
             end
         end
         local EnemyConfig = promoLibrary.getConfig("EnemyConfig")
+        local AccessoryConfig = nil
+        pcall(function() AccessoryConfig = promoLibrary.getConfig("AccessoryConfig") end)
         local all = EnemyConfig:GetAllEnemies()
         for _, info in pairs(all) do
             if type(info) == "table" and info.Drops and promoWorldUnlocked(info.World) then
-                for dropName, _ in pairs(info.Drops) do
-                    if type(dropName) == "string" and string.match(dropName, "Potion") == nil
-                        and string.match(dropName, "Token") == nil
-                        and string.match(dropName, "Shard") == nil
-                        and string.match(dropName, "Key") == nil
-                        and string.match(dropName, "Relic") == nil
-                        and string.match(dropName, "Yen") == nil
-                        and string.match(dropName, "XP") == nil then
-                        if not history[dropName] then
+                for dropName, dropInfo in pairs(info.Drops) do
+                    if type(dropName) == "string" and not history[dropName] then
+                        local isAcc = (type(dropInfo) == "table" and dropInfo.RewardType == "Accessory")
+                            or (AccessoryConfig and AccessoryConfig.GetItem and AccessoryConfig:GetItem(dropName) ~= nil)
+                        if isAcc then
                             table.insert(missing, {
                                 name = dropName,
                                 world = info.World,
@@ -7872,7 +8686,7 @@ local function promoGachaFarmWorld()
                             bal = promoPlayerData.Data and tonumber(promoPlayerData.Data[cost.ItemId]) or 0
                         end
                         if bal < (tonumber(cost.Amount) or 1) then
-                            worldNum = tonumber(tostring(worldKey):match("World(%d+)"))
+                            worldNum = tonumber(g.WorldId or g.World) or tonumber(tostring(worldKey):match("World(-?%d+)"))
                         end
                     end
                 end
@@ -7968,22 +8782,41 @@ local function promoRelicMission(m)
     if mm.Ascension and asc >= tonumber(mm.Ascension) then
         return
     end
-    if level >= 25 and level % 25 == 0 then
+    local needAscend = false
+    pcall(function()
+        local rc = promoLibrary.getConfig("Relics")
+        local list = rc and rc.Ascensions
+        if type(list) == "table" and #list > 0 then
+            for idx, a in ipairs(list) do
+                local reqLvl = tonumber(type(a) == "table" and a.Level or a) or math.huge
+                if level >= reqLvl and asc < idx then
+                    needAscend = true
+                    break
+                end
+            end
+        else
+            for idx, reqLvl in ipairs({ 25, 50, 75, 100, 150, 200 }) do
+                if level >= reqLvl and asc < idx then
+                    needAscend = true
+                    break
+                end
+            end
+        end
+    end)
+    if needAscend then
         pcall(function()
             local b = Bridges.get("RelicAscendRequest")
             if b then b:Fire(relicId) end
         end)
     else
         pcall(function()
-            local b = Bridges.get("RelicAutoUpgradeRequest")
-            if b then
-                local on = promoPlayerData.Data and promoPlayerData.Data.AutoUpgradeRelics
-                    and promoPlayerData.Data.AutoUpgradeRelics[relicId] == true
-                if not on then
-                    b:Fire(relicId)
-                end
-                promoRelicOwnedAuto[relicId] = true
+            local on = promoPlayerData.Data and promoPlayerData.Data.AutoUpgradeRelics
+                and promoPlayerData.Data.AutoUpgradeRelics[relicId] == true
+            if not on then
+                local b = Bridges.get("RelicAutoUpgradeRequest")
+                if b then b:Fire(relicId) end
             end
+            promoRelicOwnedAuto[relicId] = true
         end)
     end
 end
@@ -8033,6 +8866,7 @@ local function promoIndexStep()
         local d = promoPlayerData.Data
         local history = d.PetHistory or {}
         local avatars = d.Avatars or {}
+        local claimed = d.ClaimedIndexWorlds or {}
         local counts = {}
         local totals = {}
         local function addCount(w, owned)
@@ -8050,9 +8884,11 @@ local function promoIndexStep()
             end
         end
         local bestNum, bestCount = nil, -1
-        for w, c in pairs(counts) do
-            local need = math.min(14, totals[w] or 14)
-            local wn = tonumber(tostring(w):match("World(%d+)"))
+        for w, total in pairs(totals) do
+            if claimed[w] then continue end
+            local c = counts[w] or 0
+            local need = math.min(14, total or 14)
+            local wn = tonumber(tostring(w):match("World(-?%d+)"))
             if not wn then continue end
             if c >= need then
                 if not promoIndexClaimedSet[w] then
@@ -8064,7 +8900,7 @@ local function promoIndexStep()
                     if b then b:Fire(w) end
                     return
                 end
-            elseif c > bestCount then
+            elseif c > bestCount and promoWorldUnlocked(wn) then
                 bestNum = wn
                 bestCount = c
             end
@@ -8476,7 +9312,7 @@ local function promoProcessMission(mission)
                         promoWaveCheck[stateKey] = { wave = wave, at = tick() }
                     elseif wave ~= wc.wave then
                         promoWaveCheck[stateKey] = { wave = wave, at = tick() }
-                    elseif tick() - wc.at > 20 then
+                    elseif tick() - wc.at > ((stateKey == "Tower" or stateKey == "ShadowTower") and 35 or 20) then
                         promoWaveCheck[stateKey] = nil
                         promoLeaveModeDirect()
                         waitForTeleportComplete()
@@ -8565,8 +9401,8 @@ local function promoFindDefeatBoss()
                     local e = promoLibrary and promoLibrary.getConfig("EnemyConfig"):GetEnemy(tostring(mob))
                     if e then
                         boss = { mob = tostring(mob), model = e.ModelName, name = e.Name, world = tonumber(e.World) }
+                        break
                     end
-                    break
                 end
             end
         end
@@ -8603,7 +9439,8 @@ local function promoGachaMissionWorld()
                 if not m.Complete and m.Type == "GachaRoll" and promoIsMissionEnabled(m) then
                     local worldKey = (m.Mission and m.Mission.Gacha) or nil
                     if worldKey then
-                        worldNum = tonumber(tostring(worldKey):match("World(%d+)"))
+                        local g = promoLibrary and promoLibrary.getConfig("GachaConfig").Gachas[worldKey]
+                        worldNum = tonumber(g and (g.WorldId or g.World)) or tonumber(tostring(worldKey):match("World(-?%d+)"))
                     end
                     break
                 end
@@ -8666,7 +9503,21 @@ task.spawn(function()  -- PROMO WORKER: main loop
         end
 
         local rank = tonumber(state.PromotionRank) or 0
-        local maxRank = tonumber(state.MaxRank) or 30
+        local maxRank = tonumber(state.MaxRank)
+        if not maxRank then
+            pcall(function()
+                local pr = promoLibrary.getConfig("PromotionRankConfig")
+                local tbl = pr and (pr.Ranks or pr)
+                if type(tbl) == "table" then
+                    local hi = 0
+                    for k in pairs(tbl) do
+                        if type(k) == "number" and k > hi then hi = k end
+                    end
+                    if hi > 0 then maxRank = hi end
+                end
+            end)
+        end
+        maxRank = maxRank or 62
         if rank >= maxRank then
             PromoStatusBus.text = "Status: Max promotion reached (" .. rank .. ")"
             continue
@@ -9087,7 +9938,11 @@ task.spawn(function()  -- world farm (defeat quest)
         local vals = buildWorldValues("farm")
         if vals then
             pcall(function()
-                WorldFarmDrop:SetValues(vals)
+                local sig = table.concat(vals, "\n")
+                if sig ~= genv._promoWFValsSig then
+                    genv._promoWFValsSig = sig
+                    WorldFarmDrop:SetValues(vals)
+                end
                 local cur = Options.WorldFarmTarget and Options.WorldFarmTarget.Value
                 if cur == nil or cur == "Loading..." then
                     local saved = genv._promoWFSave or wfLoad()
@@ -9307,7 +10162,7 @@ local WK_CATS = {
     { key = "Sword", title = "Swords" }, { key = "PlayerPassive", title = "Player Passive" },
     { key = "Pets", title = "Pets" }, { key = "Quest", title = "Quest" },
     { key = "SideQuest", title = "Side Quest" }, { key = "GlobalQuest", title = "Global Quest" },
-    { key = "Command", title = "Commandment" }, { key = "Ball", title = "Ball" }, { key = "Crow", title = "Crow" },
+    { key = "Command", title = "Commandment" }, { key = "Ball", title = "Ball" }, { key = "Crow", title = "Crow" }, { key = "Pochita", title = "Pochita" },
     { key = "Stats", title = "Stats" }, { key = "Promotion", title = "Promotion" },
 }
 
@@ -9347,6 +10202,7 @@ Tabs.Webhook:AddSection("Collectors")
 Tabs.Webhook:AddToggle("WK_Command", { Title = "Commandment Webhook", Default = false })
 Tabs.Webhook:AddToggle("WK_Ball", { Title = "Ball Webhook", Default = false })
 Tabs.Webhook:AddToggle("WK_Crow", { Title = "Crow Webhook", Default = false })
+Tabs.Webhook:AddToggle("WK_Pochita", { Title = "Pochita Webhook", Default = false })
 Tabs.Webhook:AddSection("Stats")
 Tabs.Webhook:AddToggle("WK_Stats", { Title = "Stats Webhook", Default = false })
 Tabs.Webhook:AddSection("Promotion")
@@ -9609,6 +10465,7 @@ local function wkCollectIcon(cat)
     local root = cat == "Command" and workspace:FindFirstChild("World12Commandments")
         or cat == "Ball" and workspace:FindFirstChild("World8Balls")
         or cat == "Crow" and workspace:FindFirstChild("World6Corvos")
+        or cat == "Pochita" and workspace:FindFirstChild("World28Pochitas")
     if not root then return nil end
     local icon = nil
     pcall(function()
@@ -10274,6 +11131,8 @@ function wkOnCollect(promptName)
         cat = "Ball"
     elseif tostring(promptName):find("Corvo") then
         cat = "Crow"
+    elseif tostring(promptName):find("Pochita") then
+        cat = "Pochita"
     end
     if cat then
         wkSend(cat, {
@@ -10331,11 +11190,7 @@ local function relicsEnsureLibrary()
 end
 
 local function relicsWorldUnlocked(worldNum)
-    worldNum = tonumber(worldNum)
-    if not worldNum or worldNum <= 1 then return true end
-    local uw = relicsData and relicsData.Data and relicsData.Data.UnlockedWorlds
-    if type(uw) == "table" and uw[tostring(worldNum)] == true then return true end
-    return false
+    return checkWorldUnlocked(worldNum, relicsData, relicsLib)
 end
 
 local function relicsOwned(relicId)
@@ -10374,7 +11229,12 @@ function refreshRelicList()
                 table.insert(RELIC_DISPLAYS, display)
             end
         end
-        table.sort(RELIC_DISPLAYS)
+        table.sort(RELIC_DISPLAYS, function(a, b)
+            local aw = tonumber(tostring(a):match("^World (%-?%d+)"))
+            local bw = tonumber(tostring(b):match("^World (%-?%d+)"))
+            if aw and bw and aw ~= bw then return aw < bw end
+            return a < b
+        end)
     end)
     setDropdownValues(RelicFarmDrop, RELIC_DISPLAYS)
     restoreDynamicDropdown("RelicFarmSelect", RelicFarmDrop)
@@ -10503,8 +11363,9 @@ task.spawn(function()  -- relics: upgrade loop
         for relicId, entry in pairs(owned) do
             if type(entry) ~= "table" then continue end
             local level = tonumber(entry.Level) or 0
+            local asc = tonumber(entry.Ascension) or 0
             local rc = relicsLib.getConfig("Relics")
-            local maxLvl = tonumber(rc and rc.MaxLevel) or 100
+            local maxLvl = tonumber(rc and rc.MaxLevel) or 300
             if level >= maxLvl then continue end
             target = relicId
             break
@@ -10515,17 +11376,44 @@ task.spawn(function()  -- relics: upgrade loop
         end
         local entry = owned[target]
         local level = tonumber(entry.Level) or 0
-        if level > 0 and level % 25 == 0 then
+        local asc = tonumber(entry.Ascension) or 0
+        local needAsc = false
+        local rc = relicsLib.getConfig("Relics")
+        local ascList = rc and rc.Ascensions
+        if type(ascList) == "table" and #ascList > 0 then
+            for idx, a in ipairs(ascList) do
+                local reqLvl = tonumber(type(a) == "table" and a.Level or a) or math.huge
+                if level >= reqLvl and asc < idx then
+                    needAsc = true
+                    break
+                end
+            end
+        else
+            for idx, reqLvl in ipairs({ 25, 50, 75, 100, 150, 200 }) do
+                if level >= reqLvl and asc < idx then
+                    needAsc = true
+                    break
+                end
+            end
+        end
+        if needAsc then
             UiBus.set(RelicUpgradeParagraph, "Status: Ascending " .. tostring(target) .. " (Lv" .. tostring(level) .. ")...")
             pcall(function()
                 local b = Bridges.get("RelicAscendRequest")
                 if b then b:Fire(target) end
             end)
         else
+            local autoMap = relicsData.Data and relicsData.Data.AutoUpgradeRelics
+            local autoOn = type(autoMap) == "table" and autoMap[target] == true
             UiBus.set(RelicUpgradeParagraph, "Status: Upgrading " .. tostring(target) .. " (Lv" .. tostring(level) .. ")...")
             pcall(function()
-                local b = Bridges.get("RelicAutoUpgradeRequest")
-                if b then b:Fire(target) end
+                if not autoOn then
+                    local b = Bridges.get("RelicAutoUpgradeRequest")
+                    if b then b:Fire(target) end
+                else
+                    local b = Bridges.get("RelicUpgradeRequest")
+                    if b then b:Fire(target) end
+                end
             end)
         end
     end
@@ -10542,12 +11430,15 @@ end
 do
 local function initPotionsUI()
 local POTION_FAMILIES = {
-    Power = { "PowerPotion2", "PowerPotion1", "PowerSummerPotion1" },
-    Damage = { "DamagePotion2", "DamagePotion1", "DamageSummerPotion1" },
-    XP = { "XPPotion2", "XPPotion1", "XPSummerPotion1" },
-    Yen = { "YenPotion2", "YenPotion1", "YenSummerPotion1" },
-    Drop = { "DropPotion2", "DropPotion1", "DropSummerPotion1" },
-    Luck = { "LuckPotion2", "LuckPotion1", "LuckSummerPotion1" },
+    Power = { "PowerPotion3", "PowerSummerPotion1", "PowerPotion2", "PowerHalloweenPotion1", "PowerFoodBoost2", "PowerPotion1", "PowerFoodBoost1" },
+    Damage = { "DamagePotion3", "DamageSummerPotion1", "DamagePotion2", "DamageHalloweenPotion1", "DamageFoodBoost2", "DamagePotion1", "DamageFoodBoost1" },
+    XP = { "XPPotion3", "XPSummerPotion1", "XPPotion2", "XPHalloweenPotion1", "XPFoodBoost2", "XPPotion1", "XPFoodBoost1" },
+    Yen = { "YenPotion3", "YenSummerPotion1", "YenPotion2", "YenHalloweenPotion1", "YenFoodBoost2", "YenPotion1", "YenFoodBoost1" },
+    Drop = { "DropPotion3", "DropHalloweenPotion1", "DropSummerPotion1", "DropPotion2", "DropFoodBoost2", "DropPotion1", "DropFoodBoost1" },
+    Luck = { "LuckPotion3", "LuckSummerPotion1", "LuckHalloweenPotion1", "LuckPotion2", "LuckFoodBoost2", "LuckPotion1", "LuckFoodBoost1" },
+    CritChance = { "CritChanceFoodBoost1" },
+    CritDamage = { "CritDamageFoodBoost1" },
+    ShinyChance = { "ShinyChanceFoodBoost1" },
 }
 local potionLib = nil
 local potionData = nil
@@ -10556,7 +11447,7 @@ local potionPaused = {}
 local potionExpires = {}
 local potionRefired = {}
 
-local POTION_FAMILY_VALUES = { "Power", "Damage", "XP", "Yen", "Drop", "Luck" }
+local POTION_FAMILY_VALUES = POTION_FAMILY_LIST
 
 Tabs.Potions:AddSection("Auto Potions")
 Tabs.Potions:AddToggle("AutoPotions", { Title = "Auto Use Potions", Description = "Keeps selected potions active in the world", Default = false })
@@ -10593,10 +11484,10 @@ local GM_POTION_KEYS = {
     ZabanRush = "GMZabanRushPotions",
     Tower = "GMTowerPotions",
 }
-local GATE_RANK_KEYS = { E = "GMGateEPotions", D = "GMGateDPotions", C = "GMGateCPotions", B = "GMGateBPotions", A = "GMGateAPotions" }
+local GATE_RANK_KEYS = { E = "GMGateEPotions", D = "GMGateDPotions", C = "GMGateCPotions", B = "GMGateBPotions", A = "GMGateAPotions", Red = "GMGateRedPotions" }
 
 local GM_DROPDOWNS = {
-    { title = "Gate Potions", options = { { "GMGatePotions", "Gate (fallback)" }, { "GMGateEPotions", "Gate E" }, { "GMGateDPotions", "Gate D" }, { "GMGateCPotions", "Gate C" }, { "GMGateBPotions", "Gate B" }, { "GMGateAPotions", "Gate A" } } },
+    { title = "Gate Potions", options = { { "GMGatePotions", "Gate (fallback)" }, { "GMGateEPotions", "Gate E" }, { "GMGateDPotions", "Gate D" }, { "GMGateCPotions", "Gate C" }, { "GMGateBPotions", "Gate B" }, { "GMGateAPotions", "Gate A" }, { "GMGateRedPotions", "Gate Red" } } },
     { title = "Dungeon Potions", options = { { "GMDungeonPotions", "Dungeon" } } },
     { title = "Trial Potions", options = { { "GMTrialEasyPotions", "Time Trial Easy" }, { "GMTrialMediumPotions", "Time Trial Medium" }, { "GMTrialHardPotions", "Time Trial Hard" }, { "GMTrialInsanePotions", "Time Trial Insane" } } },
     { title = "Raid Potions", options = { { "GMTombRaidPotions", "Tomb Raid" }, { "GMSoulRaidPotions", "Soul Raid" }, { "GMCloverRaidPotions", "Clover Raid" }, { "GMInfinityCastlePotions", "Infinity Castle" }, { "GMTimelessRaidPotions", "Timeless Raid" }, { "GMNinjaRaidPotions", "Ninja Raid" }, { "GMSinsRaidPotions", "Sins Raid" }, { "GMOwlSuppressionPotions", "Owl Suppression" }, { "GMSanctuaryPastPotions", "Sanctuary Past" }, { "GMSanctuaryPresentPotions", "Sanctuary Present" }, { "GMSanctuaryFuturePotions", "Sanctuary Future" } } },
@@ -10704,6 +11595,14 @@ local function potionManagedFamilies()
         for key in pairs(GM_ALL_KEYS) do
             for _, f in ipairs(selectedMultiValues(Options[key] and Options[key].Value)) do
                 set[f] = true
+            end
+        end
+        if type(DISCOVERED) == "table" then
+            for _, e in ipairs(DISCOVERED) do
+                local key = "GM" .. tostring(e.id) .. "Potions"
+                for _, f in ipairs(selectedMultiValues(Options[key] and Options[key].Value)) do
+                    set[f] = true
+                end
             end
         end
     end
@@ -10882,14 +11781,28 @@ Tabs.Settings:AddButton({
                 event = bn2 and bn2:FindFirstChild("dataRemoteEvent")
             end)
 
+            local allSent = false
+            pcall(function()
+                local bridge = Bridges.get("RedeemAllCodes")
+                if bridge then bridge:Fire(); allSent = true end
+            end)
+            if not allSent then
+                local allId = resolveBridgeId("RedeemAllCodes")
+                if event and allId then
+                    allSent = pcall(function() event:FireServer({ nil, allId }) end)
+                end
+            end
+            if allSent then
+                Fluent:Notify({ Title = "Redeem Codes", Content = "Requested server to redeem all active codes!", Duration = 4 })
+                return
+            end
+
             local fired = 0
             for _, code in ipairs(REDEEM_CODES) do
                 local sent = false
                 pcall(function()
-                    if petRollLibrary then
-                        local bridge = Bridges.get("RedeemCode")
-                        if bridge then bridge:Fire(code); sent = true end
-                    end
+                    local bridge = Bridges.get("RedeemCode")
+                    if bridge then bridge:Fire(code); sent = true end
                 end)
                 if not sent then
                     local bridgeId = resolveBridgeId("RedeemCode")
@@ -10902,7 +11815,7 @@ Tabs.Settings:AddButton({
             end
 
             if fired == 0 then
-                Fluent:Notify({ Title = "Redeem Codes", Content = "RedeemCode bridge not found! Update the id list.", Duration = 4 })
+                Fluent:Notify({ Title = "Redeem Codes", Content = "RedeemCodes bridge not found! Update the id list.", Duration = 4 })
             else
                 Fluent:Notify({ Title = "Redeem Codes", Content = "Tried " .. #REDEEM_CODES .. " codes!", Duration = 4 })
             end
@@ -11289,6 +12202,24 @@ local COLLECTORS = {
         hop = commandmentServerHop,
         status = function() return CommandmentStatusParagraph end,
     },
+    {
+        key = "Pochita",
+        folder = "World28Pochitas",
+        world = 28,
+        isTarget = function(child)
+            if collectorAlreadyClaimed(child) then return false end
+            if not (child:IsA("Model") or child:IsA("BasePart")) then return false end
+            local prompt = nil
+            pcall(function() prompt = child:FindFirstChildWhichIsA("ProximityPrompt", true) end)
+            if prompt and prompt.Enabled == false then return false end
+            local n = string.lower(tostring(child.Name or ""))
+            if string.find(n, "pochita", 1, true) then return true end
+            return prompt ~= nil
+        end,
+        collect = collectSinglePochita,
+        hop = pochitaServerHop,
+        status = function() return PochitaStatusParagraph end,
+    },
 }
 
 for _, c in ipairs(COLLECTORS) do
@@ -11321,16 +12252,14 @@ for _, c in ipairs(COLLECTORS) do
             local hopOpt = Options["Auto" .. c.key .. "ServerHop"]
             local returnOpt = Options["AutoReturn" .. c.key]
             local collectOn = function() return (collectOpt and collectOpt.Value) == true end
-            if c.key == "Commandment" then
-                print("[Collector:Commandment] tick detected=" .. tostring(detected) .. " toggle=" .. tostring(collectOn()) .. " vis=" .. tostring(LocalPlayer:GetAttribute("VisibilityContext")))
-            end
 
             if detected > 0 then
-                local vis = LocalPlayer:GetAttribute("VisibilityContext")
-                local inWorld = vis and tostring(vis):match("World:(%d+)") == tostring(c.world)
-                if c.key == "Commandment" then
-                    print("[Collector:Commandment] inWorld=" .. tostring(inWorld) .. " (vis=" .. tostring(vis) .. " world=" .. tostring(c.world) .. ")")
+                if type(promoWorldUnlocked) == "function" and not promoWorldUnlocked(c.world) then
+                    UiBus.set(status, string.format("Status: World %d locked (%d detected)", c.world, detected))
+                    continue
                 end
+                local vis = LocalPlayer:GetAttribute("VisibilityContext")
+                local inWorld = vis and tostring(vis):match("World:(-?%d+)") == tostring(c.world)
                 if not inWorld then
                     if State.currentMode then
                         UiBus.set(status, c.key .. "s detected - leaving gamemode...")
@@ -11353,13 +12282,7 @@ for _, c in ipairs(COLLECTORS) do
                     if not collectOn() then break end
                     if item.Parent then
                         UiBus.set(status, string.format("Status: Collecting (%d/%d)\nDetected: %d | Collected: %d | Skipped: %d", i, detected, detected, collectedCount, skippedCount))
-                        if c.key == "Commandment" then
-                            print("[Collector:Commandment] collecting " .. tostring(item.Name))
-                        end
                         local success = c.collect(item)
-                        if c.key == "Commandment" then
-                            print("[Collector:Commandment] result=" .. tostring(success))
-                        end
                         if success then
                             collectedCount = collectedCount + 1
                         else
@@ -11429,6 +12352,7 @@ SaveManager:BuildConfigSection(Tabs.Settings)
 
 pcall(refreshEnemies)
 
+STATIC_UI_READY = true
 savedDynamicValues = readAutosaveValues()
 
 SaveManager:LoadAutoloadConfig()
@@ -11537,7 +12461,7 @@ task.delay(2, function()
 
     stopBtn.MouseButton1Click:Connect(function()
         local turned = 0
-        for _, key in ipairs({ "AutoBallServerHop", "AutoCrowServerHop", "AutoCommandmentServerHop" }) do
+        for _, key in ipairs({ "AutoBallServerHop", "AutoCrowServerHop", "AutoCommandmentServerHop", "AutoPochitaServerHop" }) do
             if Options[key] and Options[key].Value then
                 pcall(function() Options[key]:SetValue(false) end)
                 turned = turned + 1
@@ -11554,7 +12478,7 @@ task.delay(2, function()
         if setthreadidentity then pcall(setthreadidentity, 8) end
         while task.wait(0.3) do
             local anyOn = false
-            for _, key in ipairs({ "AutoBallServerHop", "AutoCrowServerHop", "AutoCommandmentServerHop" }) do
+            for _, key in ipairs({ "AutoBallServerHop", "AutoCrowServerHop", "AutoCommandmentServerHop", "AutoPochitaServerHop" }) do
                 if Options[key] and Options[key].Value then
                     anyOn = true
                     break
