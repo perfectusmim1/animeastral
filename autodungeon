@@ -1120,9 +1120,17 @@ addLoadoutUI(Tabs.Cursed, "ZabanRush")
 
 Tabs.Tower:AddSection("Tower (World 14)")
 Tabs.Tower:AddToggle("AutoTower", { Title = "Auto Tower", Default = false })
+Tabs.Tower:AddToggle("TowerUseTicket", { Title = "Use Ticket to Reset Cooldown", Default = false })
 Tabs.Tower:AddToggle("AutoLeaveTower", { Title = "Auto Leave", Default = false })
 Tabs.Tower:AddSlider("LeaveTowerFloor", { Title = "Leave Floor", Min = 1, Max = 80, Default = 80, Rounding = 0 })
 addLoadoutUI(Tabs.Tower, "Tower")
+Tabs.Tower:AddButton({
+    Title = "Reset Cooldown (Use Ticket)",
+    Callback = function()
+        pcall(manualUseTowerTicket, "World14", "Tower")
+    end
+})
+TOWER_STATUS_PARA = Tabs.Tower:AddParagraph({ Title = "Tower Status", Content = "Status: Idle" })
 
 task.wait()
 
@@ -1876,6 +1884,78 @@ function fireHalloweenRaidCreate() return fireCreateGamemode("RaidJoin", { "Crea
 function fireHalloweenRaid2Create() return fireCreateGamemode("RaidJoin", { "Create", "Halloween2", true, n = 3 }) end
 
 towerStatusHooked = false
+TOWER_RT = {
+    refusedKind = nil,
+    refusedAt = 0,
+    refusedByKey = {},
+    refusedAtByKey = {},
+    refusedUntilByKey = {},
+    ticketBackoffUntil = {},
+    joinBackoffUntil = {},
+    lastTicketTryAt = {},
+    lastActiveTowerKey = nil,
+    progressHooked = false,
+    endedHooked = false,
+    phase = nil,
+    floor = 0,
+    landingOptions = nil,
+    landingPicked = nil,
+}
+
+function formatTowerDuration(sec)
+    sec = math.max(0, math.ceil(tonumber(sec) or 0))
+    if sec >= 3600 then
+        return string.format("%dh %02dm %02ds", math.floor(sec / 3600), math.floor((sec % 3600) / 60), sec % 60)
+    elseif sec >= 60 then
+        return string.format("%dm %02ds", math.floor(sec / 60), sec % 60)
+    end
+    return string.format("%ds", sec)
+end
+
+function towerServerNow()
+    local now = nil
+    pcall(function()
+        local lib = discLib()
+        local scu = lib and lib.getUtil and lib.getUtil("ServerClockUtil")
+        if scu and scu.Now then now = scu.Now() end
+    end)
+    if type(now) == "number" then return now end
+    local ok, sNow = pcall(function() return workspace:GetServerTimeNow() end)
+    if ok and type(sNow) == "number" then return sNow end
+    return os.time()
+end
+
+function isRuneInventoryFull(lib, data)
+    local full = false
+    pcall(function()
+        local runes = data and data.Data and data.Data.Runes
+        if type(runes) ~= "table" then return end
+        local rc = lib and lib.getConfig and lib.getConfig("RuneConfig")
+        local rsu = lib and lib.getUtil and lib.getUtil("RuneStateUtil")
+        if not (rsu and rsu.CountRunes) then return end
+        local maxR = tonumber(data.Data.MaxRunes)
+        if not maxR or maxR <= 0 then
+            maxR = math.max(1, math.floor(tonumber(rc and rc.BaseMaxRunes) or 75))
+        end
+        if rsu.CountRunes({ Runes = runes }) >= maxR then
+            full = true
+        end
+    end)
+    return full
+end
+
+function towerModeIdForKey(towerKey)
+    if towerKey == "World14" then return "Tower" end
+    if type(DISCOVERED) == "table" then
+        for _, e in ipairs(DISCOVERED) do
+            if e.kind == "Tower" and e.cfgKey == towerKey then
+                return e.id
+            end
+        end
+    end
+    return tostring(towerKey or "Tower")
+end
+
 function hookTowerStatus()
     if towerStatusHooked then return end
     towerStatusHooked = true
@@ -1917,60 +1997,292 @@ TOWER_REFUSE_MSGS = {
     no_session = "That climb is gone.",
     no_map = "The tower map is not ready.",
     disabled = "The tower is disabled.",
+    no_ticket = "No Celestial Clock Ticket.",
+    no_cooldown = "Tower is not on cooldown.",
+    no_key = "Missing tower entry key.",
 }
 
 function hookTowerRefusals()
+    if not TOWER_RT.progressHooked then
+        pcall(function()
+            local lib, data = discData()
+            if lib and data and data.OnChange then
+                TOWER_RT.progressHooked = true
+                data:OnChange({ "TowerProgress" }, function()
+                    pcall(function()
+                        local tc = lib.getConfig("TowerConfig")
+                        local tsu = lib.getUtil("TowerStateUtil")
+                        local all = tc and tc.GetAllTowers and tc:GetAllTowers()
+                        if type(all) == "table" and tsu and tsu.GetCooldownRemaining and data.Data then
+                            local now = towerServerNow()
+                            for k, cfg in pairs(all) do
+                                if (tonumber(tsu.GetCooldownRemaining(data.Data, cfg, now)) or 0) <= 0 then
+                                    TOWER_RT.refusedUntilByKey[tostring(k)] = nil
+                                end
+                            end
+                        end
+                    end)
+                end)
+            end
+        end)
+    end
+    if not TOWER_RT.endedHooked then
+        pcall(function()
+            local eb = Bridges.get("TowerEnded")
+            if eb then
+                TOWER_RT.endedHooked = true
+                eb:Connect(function()
+                    TOWER_RT.phase = nil
+                    TOWER_RT.floor = 0
+                    TOWER_RT.landingOptions = nil
+                    TOWER_RT.landingPicked = nil
+                end)
+            end
+        end)
+    end
     if towerRefHooked then return end
     towerRefHooked = true
-    task.spawn(function()  -- tower: server refusal reasons (TowerState, read-only)
+    task.spawn(function()  -- tower: state + server refusal reasons (TowerState, read-only)
         if setthreadidentity then pcall(setthreadidentity, 8) end
         pcall(function()
             local b = Bridges.get("TowerState")
             if not b then return end
             b:Connect(function(data)
-                if type(data) == "table" and type(data.Refused) == "string" and data.Refused ~= "" then
+                if type(data) ~= "table" then return end
+                if type(data.Phase) == "string" then TOWER_RT.phase = data.Phase end
+                if type(data.Floor) == "number" then TOWER_RT.floor = data.Floor end
+                if type(data.Options) == "table" then TOWER_RT.landingOptions = data.Options end
+                if data.Picked ~= nil then TOWER_RT.landingPicked = data.Picked end
+                if type(data.Refused) == "string" and data.Refused ~= "" then
+                    local tk = TOWER_RT.lastActiveTowerKey or "World14"
+                    TOWER_RT.refusedKind = data.Refused
+                    TOWER_RT.refusedAt = tick()
+                    TOWER_RT.refusedByKey[tk] = data.Refused
+                    TOWER_RT.refusedAtByKey[tk] = tick()
                     towerRefusedKind = data.Refused
                     towerRefusedAt = tick()
+                    if data.Refused == "on_cooldown" then
+                        TOWER_RT.refusedUntilByKey[tk] = tick() + 15
+                    elseif data.Refused == "no_ticket" then
+                        TOWER_RT.ticketBackoffUntil[tk] = tick() + 15
+                    elseif data.Refused == "no_cooldown" then
+                        TOWER_RT.refusedUntilByKey[tk] = nil
+                    elseif data.Refused == "inventory_full" or data.Refused == "world_locked" or data.Refused == "no_key" or data.Refused == "disabled" then
+                        TOWER_RT.joinBackoffUntil[tk] = tick() + 15
+                    end
                     local msg = TOWER_REFUSE_MSGS[data.Refused] or tostring(data.Refused)
-                    setJoinStatus("Tower", "Server: " .. msg)
+                    setJoinStatus(towerModeIdForKey(tk), "Server: " .. msg)
                 end
             end)
         end)
     end)
 end
 
-function fireTowerJoinCreate()
+function getTowerCooldownRemaining(lib, data, tCfg, towerKey)
+    local rem = 0
+    pcall(function()
+        local tsu = lib and lib.getUtil and lib.getUtil("TowerStateUtil")
+        if tsu and tsu.GetCooldownRemaining and tCfg and data and data.Data then
+            rem = tonumber(tsu.GetCooldownRemaining(data.Data, tCfg, towerServerNow())) or 0
+        end
+    end)
+    if rem <= 0 then
+        local refUntil = TOWER_RT.refusedUntilByKey[towerKey] or 0
+        if refUntil > tick() then
+            rem = refUntil - tick()
+        end
+    end
+    return rem
+end
+
+function getTowerStatusInfo(towerKey, modeId, worldId, costCfg, useTicketOpt)
     hookTowerStatus()
     hookTowerRefusals()
-    if towerRefusedKind == "on_cooldown" and tick() - towerRefusedAt < 120 then
-        setJoinStatus("Tower", "Cooldown - waiting...")
+    local lib, data = discData()
+    if not (lib and data and data.Ready and data.Data) then
+        return {
+            ready = false, canEnterNow = false, canResetWithTicket = false,
+            onCooldown = false, cooldownRem = 0, tickets = 0, useTicket = false,
+            blockReason = "Loading data...",
+        }
+    end
+    local tc = lib.getConfig and lib.getConfig("TowerConfig")
+    if tc and tc.Enabled == false then
+        return {
+            ready = false, canEnterNow = false, canResetWithTicket = false,
+            onCooldown = false, cooldownRem = 0, tickets = 0, useTicket = false,
+            blockReason = "Tower disabled",
+        }
+    end
+    local tCfg = tc and tc.GetTower and tc:GetTower(towerKey)
+    local ticketItem = (tc and tc.ResetTicketItem) or "CelestialClockTicket"
+    local tickets = math.max(0, math.floor(tonumber(data.Data[ticketItem]) or 0))
+    local useTicket = Options[useTicketOpt] and Options[useTicketOpt].Value == true
+    local rem = getTowerCooldownRemaining(lib, data, tCfg, towerKey)
+    local wId = tonumber(worldId or (tCfg and tCfg.WorldId)) or 14
+    if wId > 1 and not checkWorldUnlocked(wId, data, lib) then
+        return {
+            ready = false, canEnterNow = false, canResetWithTicket = false,
+            onCooldown = rem > 0, cooldownRem = rem, tickets = tickets, useTicket = useTicket,
+            blockReason = "World " .. tostring(wId) .. " locked",
+        }
+    end
+    local cost = costCfg or (tCfg and tCfg.EntryCost)
+    if type(cost) == "table" and cost.ItemId then
+        local need = tonumber(cost.Amount) or 1
+        local have = tonumber(data.Data[cost.ItemId]) or 0
+        if have < need then
+            return {
+                ready = false, canEnterNow = false, canResetWithTicket = false,
+                onCooldown = rem > 0, cooldownRem = rem, tickets = tickets, useTicket = useTicket,
+                blockReason = "Need " .. tostring(cost.ItemId) .. " x" .. tostring(need),
+            }
+        end
+    end
+    if isRuneInventoryFull(lib, data) then
+        return {
+            ready = false, canEnterNow = false, canResetWithTicket = false,
+            onCooldown = rem > 0, cooldownRem = rem, tickets = tickets, useTicket = useTicket,
+            blockReason = "Rune inventory full",
+        }
+    end
+    if rem > 0 then
+        local ticketReady = useTicket and tickets >= 1 and tick() >= (TOWER_RT.ticketBackoffUntil[towerKey] or 0)
+        if ticketReady then
+            return {
+                ready = true, canEnterNow = false, canResetWithTicket = true,
+                onCooldown = true, cooldownRem = rem, tickets = tickets, useTicket = useTicket,
+                blockReason = nil,
+            }
+        end
+        local reason = "Cooldown (" .. formatTowerDuration(rem) .. ")"
+        if useTicket and tickets < 1 then
+            reason = reason .. " - No tickets"
+        end
+        return {
+            ready = false, canEnterNow = false, canResetWithTicket = false,
+            onCooldown = true, cooldownRem = rem, tickets = tickets, useTicket = useTicket,
+            blockReason = reason,
+        }
+    end
+    if (TOWER_RT.joinBackoffUntil[towerKey] or 0) > tick() then
+        return {
+            ready = false, canEnterNow = false, canResetWithTicket = false,
+            onCooldown = false, cooldownRem = 0, tickets = tickets, useTicket = useTicket,
+            blockReason = "Waiting...",
+        }
+    end
+    return {
+        ready = true, canEnterNow = true, canResetWithTicket = false,
+        onCooldown = false, cooldownRem = 0, tickets = tickets, useTicket = useTicket,
+        blockReason = nil,
+    }
+end
+
+function canJoinTower(towerKey, modeId, worldId, costCfg, useTicketOpt)
+    local info = getTowerStatusInfo(towerKey, modeId, worldId, costCfg, useTicketOpt)
+    return info.ready == true
+end
+
+function manualUseTowerTicket(towerKey, displayName)
+    hookTowerStatus()
+    hookTowerRefusals()
+    local lib, data = discData()
+    if not (lib and data and data.Ready and data.Data) then
+        Fluent:Notify({ Title = displayName or "Tower", Content = "Player data not ready yet.", Duration = 3 })
         return false
     end
-    local created = false
-    pcall(function()
-        local b = Bridges.get("TowerJoin")
-        if b then b:Fire({ TowerKey = "World14" }); created = true end
-    end)
-    if created then return true end
-    local key = State.towerSessions and State.towerSessions[1]
-    if not key then return false end
-    local ok = false
-    pcall(function()
-        local vc = LocalPlayer:GetAttribute("VisibilityContext")
-        local cur = vc and tonumber(tostring(vc):match("World:(-?%d+)"))
-        if cur ~= 14 then
-            Bridges.fire("RequestChangeWorld", { 14, n = 1 }, true)
-            local t0 = tick()
-            while tick() - t0 < 6 do
-                task.wait(0.25)
-                local vc2 = LocalPlayer:GetAttribute("VisibilityContext")
-                if vc2 and tonumber(tostring(vc2):match("World:(-?%d+)")) == 14 then break end
+    local tc = lib.getConfig and lib.getConfig("TowerConfig")
+    local tCfg = tc and tc.GetTower and tc:GetTower(towerKey)
+    local ticketItem = (tc and tc.ResetTicketItem) or "CelestialClockTicket"
+    local tickets = math.max(0, math.floor(tonumber(data.Data[ticketItem]) or 0))
+    local rem = getTowerCooldownRemaining(lib, data, tCfg, towerKey)
+    if rem <= 0 then
+        Fluent:Notify({ Title = displayName or "Tower", Content = "Tower is not on cooldown.", Duration = 3 })
+        return false
+    end
+    if tickets < 1 then
+        Fluent:Notify({ Title = displayName or "Tower", Content = "No Celestial Clock Tickets owned.", Duration = 3 })
+        return false
+    end
+    if tick() - (TOWER_RT.lastTicketTryAt[towerKey] or 0) < 4 then
+        return false
+    end
+    local tb = Bridges.get("TowerUseTicket")
+    if not tb then
+        Fluent:Notify({ Title = displayName or "Tower", Content = "Ticket remote unavailable.", Duration = 3 })
+        return false
+    end
+    TOWER_RT.lastTicketTryAt[towerKey] = tick()
+    TOWER_RT.lastActiveTowerKey = towerKey
+    TOWER_RT.refusedByKey[towerKey] = nil
+    tb:Fire({ TowerKey = towerKey })
+    Fluent:Notify({ Title = displayName or "Tower", Content = "Using Celestial Clock Ticket to reset cooldown...", Duration = 3 })
+    return true
+end
+
+function fireTowerWithTicket(towerKey, modeId, worldId, costCfg, useTicketOpt)
+    hookTowerStatus()
+    hookTowerRefusals()
+    local info = getTowerStatusInfo(towerKey, modeId, worldId, costCfg, useTicketOpt)
+    if not info.ready then
+        setJoinStatus(modeId, info.blockReason or "Unavailable")
+        return false
+    end
+    if info.onCooldown then
+        if not info.canResetWithTicket then
+            setJoinStatus(modeId, info.blockReason or "Cooldown - waiting...")
+            return false
+        end
+        if tick() - (TOWER_RT.lastTicketTryAt[towerKey] or 0) < 6 then
+            return false
+        end
+        local tb = Bridges.get("TowerUseTicket")
+        if not tb then return false end
+        TOWER_RT.lastTicketTryAt[towerKey] = tick()
+        TOWER_RT.lastActiveTowerKey = towerKey
+        TOWER_RT.refusedByKey[towerKey] = nil
+        setJoinStatus(modeId, "Using ticket to reset cooldown...")
+        tb:Fire({ TowerKey = towerKey })
+        local lib, data = discData()
+        local tc = lib and lib.getConfig and lib.getConfig("TowerConfig")
+        local tCfg = tc and tc.GetTower and tc:GetTower(towerKey)
+        local t0 = tick()
+        local resetOk = false
+        while tick() - t0 < 3.5 do
+            task.wait(0.15)
+            local ref = TOWER_RT.refusedByKey[towerKey]
+            if ref == "no_cooldown" then
+                TOWER_RT.refusedUntilByKey[towerKey] = nil
+                resetOk = true
+                break
+            elseif ref == "no_ticket" or ref == "disabled" then
+                return false
+            end
+            if getTowerCooldownRemaining(lib, data, tCfg, towerKey) <= 0 then
+                TOWER_RT.refusedUntilByKey[towerKey] = nil
+                resetOk = true
+                break
             end
         end
-        local b = Bridges.get("TowerJoin")
-        if b then b:Fire({ Action = "Join", InstanceKey = key }); ok = true end
-    end)
-    return ok
+        if not resetOk then
+            setJoinStatus(modeId, "Waiting ticket reset...")
+            return false
+        end
+    end
+    if State.currentMode or teleportLoadingBlocking() then
+        return false
+    end
+    local jb = Bridges.get("TowerJoin")
+    if not jb then return false end
+    TOWER_RT.lastActiveTowerKey = towerKey
+    TOWER_RT.refusedByKey[towerKey] = nil
+    jb:Fire({ TowerKey = towerKey })
+    return true
+end
+
+function fireTowerJoinCreate()
+    return fireTowerWithTicket("World14", "Tower", 14, nil, "TowerUseTicket")
 end
 
 local GAMEMODE_MODES = {
@@ -2143,6 +2455,13 @@ function discRequirement(e)
         if discBalance(e.cost.ItemId) < need then
             return "Need " .. tostring(e.cost.ItemId) .. " x" .. tostring(need)
         end
+    end
+    if e.kind == "Tower" then
+        local info = getTowerStatusInfo(e.cfgKey, e.id, e.world, e.cost, e.ticketOpt)
+        if not info.ready then
+            return info.blockReason or "Unavailable"
+        end
+        return nil
     end
     if e.kind == "NinjaExam" then
         local lib, data = discData()
@@ -2341,36 +2660,7 @@ function discFireRush(e)
 end
 
 function discFireTower(e)
-    hookTowerRefusals()
-    if towerRefusedKind == "on_cooldown" and tick() - towerRefusedAt < 120 then
-        setJoinStatus(e.id, "Cooldown - waiting...")
-        return false
-    end
-    local created = false
-    pcall(function()
-        local b = Bridges.get("TowerJoin")
-        if b then b:Fire({ TowerKey = e.cfgKey }); created = true end
-    end)
-    if created then return true end
-    local keys = discSessionKeys("Tower")
-    if #keys == 0 then return false end
-    local ok = false
-    pcall(function()
-        local vc = LocalPlayer:GetAttribute("VisibilityContext")
-        local cur = vc and tonumber(tostring(vc):match("World:(-?%d+)"))
-        if cur ~= e.world then
-            Bridges.fire("RequestChangeWorld", { e.world, n = 1 }, true)
-            local t0 = tick()
-            while tick() - t0 < 6 do
-                task.wait(0.25)
-                local vc2 = LocalPlayer:GetAttribute("VisibilityContext")
-                if vc2 and tonumber(tostring(vc2):match("World:(-?%d+)")) == e.world then break end
-            end
-        end
-        local b = Bridges.get("TowerJoin")
-        if b then b:Fire({ Action = "Join", InstanceKey = keys[1].key }); ok = true end
-    end)
-    return ok
+    return fireTowerWithTicket(e.cfgKey, e.id, e.world, e.cost, e.ticketOpt)
 end
 
 function discFire(e)
@@ -2650,11 +2940,22 @@ function discEntryUI(e, prioValues)
         or Tabs.Tower
     tab:AddSection(e.name .. " (World " .. tostring(e.world) .. ")")
     tab:AddToggle(e.auto, { Title = "Auto " .. e.name, Default = false })
+    if e.kind == "Tower" then
+        tab:AddToggle(e.ticketOpt, { Title = "Use Ticket to Reset Cooldown", Default = false })
+    end
     tab:AddToggle(e.leave, { Title = "Auto Leave", Default = false })
     local mx = math.max(1, math.floor(e.maxProgress or 50))
     tab:AddSlider(e.value, { Title = "Leave " .. e.progKind, Min = 1, Max = mx, Default = mx, Rounding = 0 })
     tab:AddToggle(e.loadT, { Title = "Equip Loadout", Default = false })
     tab:AddDropdown(e.loadS, { Title = "Loadout Stat", Values = LOADOUT_STAT_VALUES, Default = "Power" })
+    if e.kind == "Tower" then
+        tab:AddButton({
+            Title = "Reset Cooldown (Use Ticket)",
+            Callback = function()
+                pcall(manualUseTowerTicket, e.cfgKey, e.name)
+            end
+        })
+    end
     e.uiStatus = tab:AddParagraph({ Title = e.name .. " Status", Content = "Status: Idle" })
     UiBus.set(e.uiStatus, "Status: Idle")
     local prow = Tabs.Priority:AddDropdown(e.prio, { Title = e.name, Values = prioValues, Multi = false, Default = tostring(e.defPrio) })
@@ -2678,6 +2979,26 @@ function discMerge()
 end
 
 function discStatuses()
+    if TOWER_STATUS_PARA then
+        local tInfo = getTowerStatusInfo("World14", "Tower", 14, nil, "TowerUseTicket")
+        local tTxt
+        if State.currentMode == "Tower" then
+            tTxt = "In Tower [Floor " .. tostring(State.currentFloor or 0) .. "/80]"
+        elseif not (Options.AutoTower and Options.AutoTower.Value) then
+            if tInfo.onCooldown then
+                tTxt = "Off | Cooldown: " .. formatTowerDuration(tInfo.cooldownRem)
+            else
+                tTxt = "Off | Ready"
+            end
+        elseif tInfo.onCooldown and tInfo.canResetWithTicket then
+            tTxt = "Resetting cooldown (Ticket)..."
+        elseif tInfo.blockReason then
+            tTxt = tInfo.blockReason
+        else
+            tTxt = "Ready"
+        end
+        UiBus.set(TOWER_STATUS_PARA, "Status: " .. tTxt .. " | Tickets: " .. tostring(tInfo.tickets or 0))
+    end
     local lines = {}
     if State.currentMode then
         local nm = MODE_BY_ID[State.currentMode]
@@ -2689,6 +3010,12 @@ function discStatuses()
     end
     for _, e in ipairs(DISCOVERED) do
         local st = "Ready"
+        local tExtra = ""
+        local tInfo = nil
+        if e.kind == "Tower" then
+            tInfo = getTowerStatusInfo(e.cfgKey, e.id, e.world, e.cost, e.ticketOpt)
+            tExtra = " | Tickets: " .. tostring(tInfo.tickets or 0)
+        end
         if State.currentMode == e.id then
             local p = e.progKind == "Wave" and State.currentWave
                 or e.progKind == "Room" and State.currentRoom
@@ -2696,12 +3023,18 @@ function discStatuses()
                 or e.progKind == "Floor" and State.currentFloor or 0
             st = "In run [" .. e.progKind .. " " .. tostring(p or 0) .. "]"
         elseif not ((Options[e.auto] and Options[e.auto].Value)) then
-            st = "Off"
+            if tInfo and tInfo.onCooldown then
+                st = "Off (Cooldown: " .. formatTowerDuration(tInfo.cooldownRem) .. ")"
+            else
+                st = "Off"
+            end
+        elseif tInfo and tInfo.onCooldown and tInfo.canResetWithTicket then
+            st = "Resetting cooldown (Ticket)..."
         else
             local req = JOIN_BLOCK[e.id]
             if req then st = req end
         end
-        if e.uiStatus then UiBus.set(e.uiStatus, "Status: " .. st) end
+        if e.uiStatus then UiBus.set(e.uiStatus, "Status: " .. st .. tExtra) end
         if st ~= "Off" and st ~= "Idle" then
             lines[#lines + 1] = e.name .. ": " .. st
         end
@@ -2732,6 +3065,9 @@ function discBoot()
             e.dindex = #DISCOVERED + 1
             e.auto = "Auto" .. e.id
             e.leave = "AutoLeave" .. e.id
+            if e.kind == "Tower" then
+                e.ticketOpt = "UseTicket" .. e.id
+            end
             if e.arena then
                 e.arenaContainer = e.kind == "Trial" and "TimeTrialArenas" or e.kind == "Dungeon" and "DungeonArenas" or nil
             end
@@ -2771,7 +3107,7 @@ function discBoot()
                 DISC_FOUND_PARA = Tabs.Farm:AddParagraph({ Title = "Discovered Modes", Content = "No new modes found - all known." })
             end)
         end
-        while task.wait(2) do
+        while task.wait(1) do
             pcall(discStatuses)
         end
     end)
@@ -2865,7 +3201,7 @@ local function getTeleportLoading()
 end
 
 local tlStuckSince = 0
-local function teleportLoadingBlocking()
+function teleportLoadingBlocking()
     local tl = getTeleportLoading()
     if not (tl and tl.Visible) then
         tlStuckSince = 0
@@ -3576,7 +3912,11 @@ function readCurrentWave()
             local main = gui:FindFirstChild("Main")
             local waveLabel = main and (main:FindFirstChild("Wave") or main:FindFirstChild("Loop"))
             if waveLabel and waveLabel:IsA("TextLabel") then
-                wave = tonumber(waveLabel.Text:match("(%d+)")) or 0
+                if gui.Name == "TowerGui" then
+                    wave = tonumber(waveLabel.Text:match("Floor%s*(%d+)")) or 0
+                else
+                    wave = tonumber(waveLabel.Text:match("(%d+)")) or 0
+                end
             end
         end
     end)
@@ -3603,7 +3943,7 @@ function readCurrentFloor()
         local waveLabel = towerGui and towerGui:FindFirstChild("Main")
             and towerGui.Main:FindFirstChild("Wave")
         if waveLabel and waveLabel:IsA("TextLabel") then
-            floor = tonumber(waveLabel.Text:match("(%d+)")) or 0
+            floor = tonumber(waveLabel.Text:match("Floor%s*(%d+)")) or 0
         end
     end)
     return floor
@@ -3977,7 +4317,7 @@ task.spawn(function()  -- mode detect + state update
             SanctuaryPresent = true,
             SanctuaryFuture = true,
             ZabanRush = true,
-            Tower = true,
+            Tower = canJoinTower("World14", "Tower", 14, nil, "TowerUseTicket"),
         }
 
         for _, e in ipairs(DISCOVERED) do
@@ -4248,6 +4588,77 @@ SIMPLE_JOIN_MODES = {
     { mode = "HalloweenRaid2", fire = fireHalloweenRaid2Create, ctx = isHalloweenRaid2Context },
 }
 
+function leaveTowerOrBank(mode, currentFloor, targetValue, fromAutoLeave)
+    if not fromAutoLeave then
+        return leaveCurrentMode()
+    end
+    local towerKey = (mode == "Tower") and "World14" or (MODE_BY_ID[mode] and MODE_BY_ID[mode].cfgKey) or "World14"
+    local totalFloors = (mode == "Tower") and 80 or (MODE_BY_ID[mode] and MODE_BY_ID[mode].maxProgress) or 80
+    local floorsPerLanding = 10
+    pcall(function()
+        local lib = discLib()
+        local tc = lib and lib.getConfig and lib.getConfig("TowerConfig")
+        local tCfg = tc and tc.GetTower and tc:GetTower(towerKey)
+        if tCfg then
+            if tc.GetTotalFloors then totalFloors = tc:GetTotalFloors(tCfg) end
+            if tc.GetFloorsPerLanding then floorsPerLanding = tc:GetFloorsPerLanding(tCfg) end
+        end
+    end)
+    local isLanding = currentFloor > 0 and floorsPerLanding > 0 and (currentFloor % floorsPerLanding == 0)
+    local isFinal = currentFloor >= totalFloors
+    if not isLanding and not isFinal then
+        return leaveCurrentMode()
+    end
+    local t0 = tick()
+    while tick() - t0 < 4.5 do
+        local vis = tostring(LocalPlayer:GetAttribute("VisibilityContext") or "")
+        if not vis:match("^Tower:") then
+            return true
+        end
+        if not isFinal then
+            local win = LocalPlayer.PlayerGui:FindFirstChild("Windows")
+            local landing = win and win:FindFirstChild("TowerLanding")
+            local main = landing and landing:FindFirstChild("Main")
+            if (landing and landing.Visible) or TOWER_RT.phase == "Landing" then
+                local bankBtn = main and main:FindFirstChild("Bank")
+                local choiceBridge = Bridges.get("TowerLandingChoice")
+                if not (bankBtn and bankBtn.Visible) then
+                    local sigil = nil
+                    pcall(function()
+                        local lib, data = discData()
+                        local tsu = lib and lib.getUtil and lib.getUtil("TowerStateUtil")
+                        if tsu and tsu.PickPreferredSigil and data and data.Data and type(TOWER_RT.landingOptions) == "table" then
+                            sigil = tsu.PickPreferredSigil(data.Data, TOWER_RT.landingOptions)
+                        end
+                        if not sigil and type(TOWER_RT.landingOptions) == "table" then
+                            sigil = TOWER_RT.landingOptions[1]
+                        end
+                    end)
+                    if sigil and choiceBridge then
+                        pcall(function() choiceBridge:Fire({ Action = "pick", Sigil = sigil }) end)
+                    elseif main then
+                        local opt1 = main:FindFirstChild("Sigils") and main.Sigils:FindFirstChild("Option1")
+                        if opt1 then robustClickObject(opt1) end
+                    end
+                    task.wait(0.25)
+                end
+                if choiceBridge then
+                    pcall(function() choiceBridge:Fire({ Action = "bank" }) end)
+                elseif bankBtn and bankBtn.Visible then
+                    robustClickObject(bankBtn)
+                end
+                task.wait(0.6)
+            end
+        end
+        task.wait(0.15)
+    end
+    local visEnd = tostring(LocalPlayer:GetAttribute("VisibilityContext") or "")
+    if visEnd:match("^Tower:") then
+        return leaveCurrentMode()
+    end
+    return true
+end
+
 task.spawn(function()  -- join: raid/defense/cursed modes
     if setthreadidentity then pcall(setthreadidentity, 8) end
     while task.wait(0.4) do
@@ -4260,36 +4671,54 @@ task.spawn(function()  -- join: raid/defense/cursed modes
         if State.currentMode then continue end
         if teleportLoadingBlocking() then continue end
 
-        for _, m in ipairs(SIMPLE_JOIN_MODES) do
+        local candidates = {}
+        for idx, m in ipairs(SIMPLE_JOIN_MODES) do
             local isEnabled = Options["Auto" .. m.mode] and Options["Auto" .. m.mode].Value
-            if not isEnabled then continue end
-            if not State.canJoin[m.mode] then continue end
+            if isEnabled and State.canJoin[m.mode] then
+                candidates[#candidates + 1] = { m = m, prio = State.priorities[m.mode] or 99, idx = idx }
+            end
+        end
+        table.sort(candidates, function(a, b)
+            if a.prio ~= b.prio then return a.prio < b.prio end
+            return a.idx < b.idx
+        end)
 
+        for _, c in ipairs(candidates) do
+            local m = c.m
             local blocked = false
             for _, info in ipairs(GAMEMODE_INVITES) do
                 local otherEnabled = Options[info.optionKey] and Options[info.optionKey].Value
-                if otherEnabled and State.canJoin[info.mode] and State.priorities[info.mode] < (State.priorities[m.mode] or 99) then
+                if otherEnabled and State.canJoin[info.mode] and State.priorities[info.mode] < c.prio then
                     if isInviteAvailable(info) then blocked = true; break end
                 end
             end
             if blocked then continue end
 
             State.isJoining = true
-            m.fire()
             setJoinStatus(m.mode, "Joining " .. tostring(m.mode) .. "...")
+            local firedOk = m.fire()
+            if firedOk == false then
+                State.isJoining = false
+                continue
+            end
             State.hasLeft[m.mode] = false
 
             waitForTeleportComplete()
 
             local entered = false
             local checkStart = tick()
+            local isTowerMode = (m.mode == "Tower") or (modeKind(m.mode) == "Tower")
+            local tk = (m.mode == "Tower") and "World14" or (MODE_BY_ID[m.mode] and MODE_BY_ID[m.mode].cfgKey)
             while tick() - checkStart < 5 do
                 if m.ctx(LocalPlayer:GetAttribute("VisibilityContext")) then entered = true; break end
+                if isTowerMode and tk and TOWER_RT.refusedByKey[tk] then break end
                 task.wait(0.2)
             end
 
             State.isJoining = false
-            setJoinStatus(m.mode, entered and ("In " .. tostring(m.mode)) or "Join failed - retrying")
+            if not (isTowerMode and tk and TOWER_RT.refusedByKey[tk]) then
+                setJoinStatus(m.mode, entered and ("In " .. tostring(m.mode)) or "Join failed - retrying")
+            end
             if not entered then task.wait(2) end
             break
         end
@@ -4379,6 +4808,8 @@ task.spawn(function()  -- main farm + leave loop
         end
 
         local leaveModeCfg = LEAVE_CFG[mode]
+        local leaveByTarget = false
+        local leaveTargetValue = 0
         if mode == "Gate" then
             local devMode = Options.GateDevMode and Options.GateDevMode.Value
             local leaveEnabled = false
@@ -4404,6 +4835,8 @@ task.spawn(function()  -- main farm + leave loop
                 end
                 if State.currentWave > targetValue or (State.currentWave == targetValue and aliveCount == 0) then
                     shouldLeave = true
+                    leaveByTarget = true
+                    leaveTargetValue = targetValue
                 end
             end
         elseif leaveModeCfg then
@@ -4416,9 +4849,11 @@ task.spawn(function()  -- main farm + leave loop
                         if isEnemyAlive(e) then aliveCount = aliveCount + 1 end
                     end
                 end
-                local current = State[leaveModeCfg.field]
-                if current > targetValue or (current == targetValue and (leaveModeCfg.noAlive or aliveCount == 0)) then
+                local current = tonumber(State[leaveModeCfg.field]) or 0
+                if current > 0 and (current > targetValue or (current == targetValue and (leaveModeCfg.noAlive or aliveCount == 0))) then
                     shouldLeave = true
+                    leaveByTarget = true
+                    leaveTargetValue = targetValue
                 end
             end
         end
@@ -4428,11 +4863,16 @@ task.spawn(function()  -- main farm + leave loop
             local hum = char and char:FindFirstChildOfClass("Humanoid")
             if not hum or hum.Health <= 0 then
                 shouldLeave = true
+                leaveByTarget = false
             end
         end
 
         if shouldLeave then
-            leaveCurrentMode()
+            if mode == "Tower" or modeKind(mode) == "Tower" then
+                leaveTowerOrBank(mode, State.currentFloor or 0, leaveTargetValue, leaveByTarget)
+            else
+                leaveCurrentMode()
+            end
             if mode == "Gate" then lastGateRank = nil end
 
             task.wait(1)
@@ -12641,7 +13081,7 @@ local function hwFindZoneTargets(worldNum, selectedLabels)
     return targets, wantBoss, folder
 end
 
-local function hwCollectGoldenPumpkins(statusPara)
+local function hwCollectGoldenPumpkins()
     local ec = hwCfg("EventConfig")
     local hw = ec and ec.Events and ec.Events.Halloween1
     local ph = hw and hw.PumpkinHunt
@@ -12660,7 +13100,6 @@ local function hwCollectGoldenPumpkins(statusPara)
         if not gotMap[id] then missing[id] = true end
     end
     if not next(missing) then
-        UiBus.set(statusPara, "Pumpkins: All 10/10 collected!")
         return false
     end
 
@@ -12692,13 +13131,10 @@ local function hwCollectGoldenPumpkins(statusPara)
             end
         end
     end
-    local remaining = 0
-    for _ in pairs(missing) do remaining = remaining + 1 end
-    UiBus.set(statusPara, string.format("Pumpkins: %d collected (clicked %d)", #ids - remaining, clicked))
     return clicked > 0
 end
 
-local function hwCollectTrickOrTreat(statusPara)
+local function hwCollectTrickOrTreat()
     local ec = hwCfg("EventConfig")
     local totCfg = ec and ec.Events and ec.Events.Halloween1 and ec.Events.Halloween1.TrickOrTreat
     local cdSec = tonumber(totCfg and totCfg.Cooldown) or 10800
@@ -12769,7 +13205,6 @@ local function hwCollectTrickOrTreat(statusPara)
             task.wait(0.35)
         end
     end
-    UiBus.set(statusPara, "Trick-or-Treat: Visited " .. tostring(count) .. " house(s)")
     return count > 0
 end
 
@@ -12781,18 +13216,6 @@ local function buildHalloweenUI()
     local hwDropdownRegion = nil
 
     Tabs.Halloween:AddSection("Farm")
-    Tabs.Halloween:AddButton({
-        Title = "Teleport to Halloween",
-        Callback = function()
-            task.spawn(function() changeWorld(-2, 0.5) end)
-        end
-    })
-    Tabs.Halloween:AddButton({
-        Title = "Teleport to Halloween Part 2",
-        Callback = function()
-            task.spawn(function() changeWorld(-3, 0.5) end)
-        end
-    })
     Tabs.Halloween:AddToggle("AutoFarmHw", { Title = "Auto Farm", Default = false })
     local hwEnemyDrop = Tabs.Halloween:AddDropdown("HwEnemyDropdown", { Title = "Select Enemies", Values = { "--" }, Multi = true, Default = {} })
 
@@ -12877,12 +13300,10 @@ local function buildHalloweenUI()
         Title = "Refresh Enemies",
         Callback = function() pcall(refreshHwEnemies, false) end
     })
-    local hwFarmStatus = Tabs.Halloween:AddParagraph({ Title = "Farm Status", Content = "Status: Idle" })
 
     Tabs.Halloween:AddSection("Collectibles")
     Tabs.Halloween:AddToggle("AutoHwTrickOrTreat", { Title = "Auto Collect Trick-or-Treat Houses", Default = false })
     Tabs.Halloween:AddToggle("AutoHwGoldenPumpkins", { Title = "Auto Collect Golden Pumpkins", Default = false })
-    local hwCollectStatus = Tabs.Halloween:AddParagraph({ Title = "Collectibles Status", Content = "Status: Loading..." })
 
     Tabs.Halloween:AddSection("Halloween Raid")
     Tabs.Halloween:AddToggle("AutoHalloweenRaid", { Title = "Auto Halloween Raid", Default = false })
@@ -12892,7 +13313,6 @@ local function buildHalloweenUI()
     Tabs.Halloween:AddDropdown("HalloweenRaidLoadoutStat", { Title = "Loadout Stat", Values = LOADOUT_STAT_VALUES, Default = "Power" })
     Tabs.Halloween:AddToggle("AutoHwArmCurses", { Title = "Auto Arm Curses", Default = false })
     Tabs.Halloween:AddDropdown("HwArmCursesList", { Title = "Select Curses", Values = hwValuesFrom(HW_CURSE_ENTRIES), Multi = true, Default = {} })
-    local hwRaid1Status = Tabs.Halloween:AddParagraph({ Title = "Halloween Raid Status", Content = "Status: Idle" })
 
     Tabs.Halloween:AddSection("Halloween Raid II")
     Tabs.Halloween:AddToggle("AutoHalloweenRaid2", { Title = "Auto Halloween Raid II", Default = false })
@@ -12900,7 +13320,6 @@ local function buildHalloweenUI()
     Tabs.Halloween:AddSlider("LeaveHalloweenRaid2Wave", { Title = "Leave Wave", Min = 1, Max = 100, Default = 100, Rounding = 0 })
     Tabs.Halloween:AddToggle("HalloweenRaid2Loadout", { Title = "Equip Loadout", Default = false })
     Tabs.Halloween:AddDropdown("HalloweenRaid2LoadoutStat", { Title = "Loadout Stat", Values = LOADOUT_STAT_VALUES, Default = "Power" })
-    local hwRaid2Status = Tabs.Halloween:AddParagraph({ Title = "Halloween Raid II Status", Content = "Status: Idle" })
 
     Tabs.Halloween:AddSection("Halloween Trial")
     Tabs.Halloween:AddToggle("AutoTrialHalloween", { Title = "Auto Halloween Trial", Default = false })
@@ -12908,13 +13327,11 @@ local function buildHalloweenUI()
     Tabs.Halloween:AddSlider("LeaveTrialHalloweenRoom", { Title = "Leave Room", Min = 1, Max = 50, Default = 50, Rounding = 0 })
     Tabs.Halloween:AddToggle("TrialHalloweenLoadout", { Title = "Equip Loadout", Default = false })
     Tabs.Halloween:AddDropdown("TrialHalloweenLoadoutStat", { Title = "Loadout Stat", Values = LOADOUT_STAT_VALUES, Default = "Power" })
-    local hwTrialStatus = Tabs.Halloween:AddParagraph({ Title = "Halloween Trial Status", Content = "Status: Idle" })
 
     Tabs.Halloween:AddSection("Event Level & Prestige")
     Tabs.Halloween:AddToggle("AutoHwSpendPoints", { Title = "Auto Spend Stat Points", Default = false })
     Tabs.Halloween:AddDropdown("HwSpendStatSelect", { Title = "Target Stat", Values = { "Power", "Damage", "Currency", "Xp", "Drop", "Luck" }, Multi = false, Default = "Power" })
     Tabs.Halloween:AddToggle("AutoHwPrestige", { Title = "Auto Prestige", Default = false })
-    local hwLevelStatus = Tabs.Halloween:AddParagraph({ Title = "Event Level & Prestige", Content = "Status: Loading..." })
 
     Tabs.Halloween:AddSection("Soul Lantern & Abracadabra")
     Tabs.Halloween:AddToggle("AutoHwSoulLantern", { Title = "Auto Open Soul Lantern", Default = false })
@@ -12985,11 +13402,9 @@ local function buildHalloweenUI()
             Fluent:Notify({ Title = "Halloween", Content = "Pet list refreshed!", Duration = 3 })
         end
     })
-    local hwAbraStatus = Tabs.Halloween:AddParagraph({ Title = "Soul Lantern & Abracadabra", Content = "Status: Idle" })
 
     Tabs.Halloween:AddSection("Hallow Skill Tree")
     Tabs.Halloween:AddToggle("AutoHwSkillTree", { Title = "Auto Unlock Hallow Tree", Default = false })
-    local hwTreeStatus = Tabs.Halloween:AddParagraph({ Title = "Hallow Skill Tree", Content = "Status: Loading..." })
 
     task.spawn(function()  -- halloween: init lists
         if setthreadidentity then pcall(setthreadidentity, 8) end
@@ -13028,22 +13443,19 @@ local function buildHalloweenUI()
                     hwHover = false
                     disableHover()
                 end
-                if farmOn then UiBus.set(hwFarmStatus, "Status: Paused (higher priority active)") end
                 continue
             end
 
             if hwEnsure() and hwData and hwData.Ready then
-                if pumpOn then pcall(hwCollectGoldenPumpkins, hwCollectStatus) end
-                if totOn then pcall(hwCollectTrickOrTreat, hwCollectStatus) end
+                if pumpOn then pcall(hwCollectGoldenPumpkins) end
+                if totOn then pcall(hwCollectTrickOrTreat) end
             end
 
             if farmOn then
                 local curW = currentWorldNum()
                 local targetW = (curW == -2 or curW == -3) and curW or hwActiveRegion
-                local regName = hwRegionName(targetW)
 
                 if targetW == -3 and not checkWorldUnlocked(-3, hwData, hwLib) then
-                    UiBus.set(hwFarmStatus, "Status: Halloween Part 2 locked")
                     hwHover = false
                     disableHover()
                     continue
@@ -13051,7 +13463,6 @@ local function buildHalloweenUI()
 
                 State.lastFarmWorld = targetW
                 if curW ~= targetW then
-                    UiBus.set(hwFarmStatus, "Status: Teleporting to " .. regName .. "...")
                     changeWorld(targetW, 0.8)
                     if targetW ~= hwDropdownRegion then
                         pcall(refreshHwEnemies, true)
@@ -13063,18 +13474,13 @@ local function buildHalloweenUI()
                 local bossMeta = HW_BOSS_META[targetW]
                 if #targets == 0 then
                     if wantBoss and bossMeta then
-                        UiBus.set(hwFarmStatus, string.format("Status: Moving to %s (%s)...", bossMeta.name, regName))
                         goToBossArea(targetW, bossMeta.name, bossMeta.id)
-                    else
-                        UiBus.set(hwFarmStatus, string.format("Status: Scanning %s spawns...", regName))
-                        if bossMeta then
-                            pcall(function() LocalPlayer:RequestStreamAroundAsync(bossMeta.fallbackPos) end)
-                        end
+                    elseif bossMeta then
+                        pcall(function() LocalPlayer:RequestStreamAroundAsync(bossMeta.fallbackPos) end)
                     end
                     hwHover = false
                     disableHover()
                 else
-                    UiBus.set(hwFarmStatus, string.format("Status: Farming %d enemy(s) (%s)", #targets, regName))
                     hwHover = true
                     pcall(function()
                         farmEnemies(targets, "Farm", "", function()
@@ -13092,71 +13498,18 @@ local function buildHalloweenUI()
                     hwHover = false
                     disableHover()
                 end
-                UiBus.set(hwFarmStatus, "Status: Idle")
             end
         end
     end)
 
-    task.spawn(function()  -- halloween: automation & status loop
+    task.spawn(function()  -- halloween: automation loop
         if setthreadidentity then pcall(setthreadidentity, 8) end
-        local lastSlow, lastTree, lastAbra, lastLantern, curseLastFire = 0, 0, 0, 0, 0
+        local lastTree, lastAbra, lastLantern, curseLastFire = 0, 0, 0, 0
         while task.wait(0.4) do
             if not hwEnsure() or not (hwData and hwData.Ready and hwData.Data) then continue end
             local d = hwData.Data
             local now = tick()
-            local paused = isMultiplayerPaused()
-
-            if now - lastSlow >= 1.2 then
-                lastSlow = now
-                local ev = (type(d.Events) == "table" and d.Events.Halloween1) or {}
-                local pumpGot = 0
-                if type(ev.Pumpkins) == "table" then
-                    for _, v in pairs(ev.Pumpkins) do if v then pumpGot = pumpGot + 1 end end
-                end
-                local houseReady = 0
-                local sNowOk, sNow = pcall(function() return workspace:GetServerTimeNow() end)
-                local srvNow = (sNowOk and sNow) or os.time()
-                local houses = type(ev.Houses) == "table" and ev.Houses or {}
-                for i = 1, 6 do
-                    if (tonumber(houses["House" .. i]) or 0) + 10800 <= srvNow then houseReady = houseReady + 1 end
-                end
-                UiBus.set(hwCollectStatus, string.format("Houses Ready: %d/6 | Golden Pumpkins: %d/10", houseReady, pumpGot))
-
-                local hKeys = hwItemCount("HalloweenKey")
-                local gKeys = hwItemCount("GraveKey")
-                local r1Txt = (State.currentMode == "HalloweenRaid" and ("In Raid [Wave " .. tostring(State.currentWave) .. "]"))
-                    or (Options.AutoHalloweenRaid and Options.AutoHalloweenRaid.Value and (hKeys > 0 and "Waiting to join" or "Missing HalloweenKey") or "Idle")
-                UiBus.set(hwRaid1Status, string.format("Status: %s | HalloweenKey: %d", r1Txt, hKeys))
-
-                local r2Unlocked = checkWorldUnlocked(-3, hwData, hwLib)
-                local r2Txt = not r2Unlocked and "Halloween Part 2 Locked"
-                    or (State.currentMode == "HalloweenRaid2" and ("In Raid II [Wave " .. tostring(State.currentWave) .. "]"))
-                    or (Options.AutoHalloweenRaid2 and Options.AutoHalloweenRaid2.Value and (gKeys > 0 and "Waiting to join" or "Missing GraveKey") or "Idle")
-                UiBus.set(hwRaid2Status, string.format("Status: %s | GraveKey: %d", r2Txt, gKeys))
-
-                local trialOpen = workspace:FindFirstChild("TimeTrialArenas") and workspace.TimeTrialArenas:FindFirstChild("Halloween1") ~= nil
-                local trTxt = (State.currentMode == "TrialHalloween" and ("In Trial [Room " .. tostring(State.currentTrialRoom) .. "]"))
-                    or (trialOpen and "Trial Portal Open!" or "Waiting for Trial schedule")
-                UiBus.set(hwTrialStatus, "Status: " .. trTxt)
-
-                local lv = tonumber(ev.Level) or 1
-                local pr = tonumber(ev.Prestige) or 0
-                local maxLv = 25 + pr * 25
-                local pts = tonumber(ev.StatPoints) or 0
-                UiBus.set(hwLevelStatus, string.format("Level: %d/%d | Prestige: %d/3 | Unspent Points: %d", lv, maxLv, pr, pts))
-
-                local htCount = 0
-                if type(d.SkillTree) == "table" and type(d.SkillTree.HallowTree) == "table" then
-                    for _, v in pairs(d.SkillTree.HallowTree) do if v == true then htCount = htCount + 1 end end
-                end
-                UiBus.set(hwTreeStatus, string.format("Unlocked Nodes: %d | Pumpkin Medals: %s", htCount, tostring(hwItemCount("PumpkinMedal"))))
-
-                local souls = hwItemCount("LanternSoul")
-                local passive = type(d.ActiveHalloweenPassive) == "table" and d.ActiveHalloweenPassive or nil
-                UiBus.set(hwAbraStatus, string.format("Lantern Souls: %d | Active Passive: %s", souls, passive and (tostring(passive.Name) .. " (" .. tostring(passive.Rarity) .. ")") or "None"))
-            end
-
-            if paused then continue end
+            if isMultiplayerPaused() then continue end
 
             -- 1. Auto Arm Curses (Halloween Raid)
             if Options.AutoHwArmCurses and Options.AutoHwArmCurses.Value and now - curseLastFire >= 2 then
