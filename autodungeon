@@ -25,6 +25,7 @@ local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local CoreGui = game:GetService("CoreGui")
+local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local ENDPOINT = "https://plua.vercel.app/api/l/B9CcLtGyEFcnTVz7b2gt/feedback"
@@ -584,30 +585,31 @@ end
 
 if hookmetamethod and checkcaller then
     local oldNC
+    local deferFn = task.defer or task.spawn
     oldNC = hookmetamethod(game, "__namecall", function(self, ...)
-        if not checkcaller() and AnimSpeed.enabled then
+        if AnimSpeed.enabled and not checkcaller() then
             local m = getnamecallmethod()
             if m == "AdjustSpeed" then
                 return oldNC(self, select(1, ...) * AnimSpeed.charMult)
             elseif m == "LoadAnimation" or m == "PlayAnimation" then
                 local track = oldNC(self, ...)
                 if typeof(track) == "Instance" and track:IsA("AnimationTrack") then
-                    task.spawn(function()
-                        pcall(track.AdjustSpeed, track, AnimSpeed.charMult)
-                    end)
+                    deferFn(pcall, track.AdjustSpeed, track, AnimSpeed.charMult)
                 end
                 return track
-            elseif m == "Create" and self.ClassName == "TweenService" then
+            elseif m == "Create" and rawequal(self, TweenService) then
                 local inst, info, props = ...
-                local scaled = TweenInfo.new(
-                    info.Time / AnimSpeed.uiMult,
-                    info.EasingStyle,
-                    info.EasingDirection,
-                    info.RepeatCount,
-                    info.Reverses,
-                    info.DelayTime
-                )
-                return oldNC(self, inst, scaled, props)
+                if typeof(info) == "TweenInfo" and AnimSpeed.uiMult > 0 then
+                    local scaled = TweenInfo.new(
+                        info.Time / AnimSpeed.uiMult,
+                        info.EasingStyle,
+                        info.EasingDirection,
+                        info.RepeatCount,
+                        info.Reverses,
+                        info.DelayTime
+                    )
+                    return oldNC(self, inst, scaled, props)
+                end
             end
         end
         return oldNC(self, ...)
@@ -615,6 +617,7 @@ if hookmetamethod and checkcaller then
 end
 
 local UiBus = {}
+local UiBusLast = {}
 function UiBus.set(paragraph, text)
     UiBus[paragraph] = text
 end
@@ -629,18 +632,24 @@ local questPauseState = false
 questPauseLastNotify = 0
 local function questPauseNotify()
     local on = questSystemsActive()
-    local changed = (on and not questPauseState) or ((not on) and questPauseState)
-    if on and not questPauseState then
-        questPauseState = true
-    elseif not on and questPauseState then
-        questPauseState = false
+    local anyPausedTarget = (Options.AutoFarm and Options.AutoFarm.Value)
+        or (Options.AutoPromotion and Options.AutoPromotion.Value)
+        or (Options.WorldFarmEnabled and Options.WorldFarmEnabled.Value)
+        or (Options.AutoFarmHw and Options.AutoFarmHw.Value)
+    if not anyPausedTarget then
+        questPauseState = on
+        return on
     end
-    if changed and tick() - questPauseLastNotify > 20 then
-        questPauseLastNotify = tick()
-        if on then
-            Fluent:Notify({ Title = "Paused", Content = "Quest systems are active. Farming and promotion paused.", Duration = 4 })
-        else
-            Fluent:Notify({ Title = "Resumed", Content = "Quest systems are off. Farming and promotion resumed.", Duration = 4 })
+    local changed = (on and not questPauseState) or ((not on) and questPauseState)
+    if changed then
+        questPauseState = on
+        if tick() - questPauseLastNotify > 20 then
+            questPauseLastNotify = tick()
+            if on then
+                Fluent:Notify({ Title = "Paused", Content = "Quest systems are active. Farming and promotion paused.", Duration = 4 })
+            else
+                Fluent:Notify({ Title = "Resumed", Content = "Quest systems are off. Farming and promotion resumed.", Duration = 4 })
+            end
         end
     end
     return on
@@ -972,6 +981,10 @@ end
 task.spawn(function()  -- shrine: offering loop
     if setthreadidentity then pcall(setthreadidentity, 8) end
     while task.wait(1) do
+        local goddessOn = Options.AutoShrineGoddess and Options.AutoShrineGoddess.Value
+        local demonOn = Options.AutoShrineDemonKing and Options.AutoShrineDemonKing.Value
+        local otsuOn = Options.AutoShrineOtsutsuki and Options.AutoShrineOtsutsuki.Value
+        if not goddessOn and not demonOn and not otsuOn then continue end
         if isMultiplayerPaused() then continue end
         if Options.AutoPromotion and Options.AutoPromotion.Value then continue end
         if questSystemsActive() then continue end
@@ -980,13 +993,6 @@ task.spawn(function()  -- shrine: offering loop
         if not (shrineData and shrineData.Ready) then continue end
         if tick() - shrineLast < 1 then continue end
         shrineLast = tick()
-
-        local goddessOn = Options.AutoShrineGoddess and Options.AutoShrineGoddess.Value
-        local demonOn = Options.AutoShrineDemonKing and Options.AutoShrineDemonKing.Value
-        local otsuOn = Options.AutoShrineOtsutsuki and Options.AutoShrineOtsutsuki.Value
-        if not goddessOn and not demonOn and not otsuOn then
-            continue
-        end
 
         local fired = false
         if goddessOn then
@@ -1201,6 +1207,11 @@ local function selectedMultiValues(value)
     return selected
 end
 
+local function tryGetRootPart()
+    local char = LocalPlayer.Character
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+
 function getRootPart()
     local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
     return char and char:FindFirstChild("HumanoidRootPart")
@@ -1255,7 +1266,7 @@ local function activeEnemiesFolder()
         return nil
     end
 
-    local root = getRootPart()
+    local root = tryGetRootPart()
     if root then
         local closestWorld = nil
         local minDistance = math.huge
@@ -1281,6 +1292,61 @@ local function setDropdownValues(dropdown, values)
     local ok = false
     if dropdown.SetValues then ok = pcall(function() dropdown:SetValues(values) end) end
     if not ok then pcall(function() dropdown.Values = values end) end
+end
+
+local function applyDropdownFilter(displays, drop, text)
+    text = tostring(text or ""):lower()
+    local filtered = {}
+    for _, display in ipairs(displays) do
+        if text == "" or string.find(string.lower(display), text, 1, true) then
+            filtered[#filtered + 1] = display
+        end
+    end
+    setDropdownValues(drop, filtered)
+end
+
+local function formatShortNumber(v, decimals, lib)
+    v = tonumber(v) or 0
+    local formatted = nil
+    if lib and lib.getUtil then
+        pcall(function()
+            local fu = lib.getUtil("FormatUtil")
+            if fu and fu.Number then formatted = fu.Number(v, 1) end
+        end)
+    end
+    if formatted ~= nil then return tostring(formatted) end
+    local fmt = "%." .. tostring(decimals or 1) .. "f"
+    local abs = math.abs(v)
+    if abs >= 1e12 then return string.format(fmt .. "T", v / 1e12)
+    elseif abs >= 1e9 then return string.format(fmt .. "B", v / 1e9)
+    elseif abs >= 1e6 then return string.format(fmt .. "M", v / 1e6)
+    elseif abs >= 1e3 then return string.format(fmt .. "K", v / 1e3) end
+    return tostring(v)
+end
+
+local function needsRelicAscension(lib, level, asc)
+    local needAsc = false
+    pcall(function()
+        local rc = lib and lib.getConfig and lib.getConfig("Relics")
+        local ascList = rc and rc.Ascensions
+        if type(ascList) == "table" and #ascList > 0 then
+            for idx, a in ipairs(ascList) do
+                local reqLvl = tonumber(type(a) == "table" and a.Level or a) or math.huge
+                if level >= reqLvl and asc < idx then
+                    needAsc = true
+                    break
+                end
+            end
+        else
+            for idx, reqLvl in ipairs({ 25, 50, 75, 100, 150, 200 }) do
+                if level >= reqLvl and asc < idx then
+                    needAsc = true
+                    break
+                end
+            end
+        end
+    end)
+    return needAsc
 end
 
 function refreshEnemies()
@@ -1352,11 +1418,28 @@ local function getPartRadius(part)
     if not part or not part:IsA("BasePart") then return nil end
     local sizes = { part.Size.X, part.Size.Y, part.Size.Z }
     table.sort(sizes)
-    return sizes[3] / 2
+    return sizes[2] / 2
 end
 
+local cachedPlayerRange = 15
+local cachedPlayerRangeAt = 0
 local function getPlayerRange()
+    local now = tick()
+    if now - cachedPlayerRangeAt < 1.5 then
+        return cachedPlayerRange
+    end
     local ok, radius = pcall(function()
+        if type(discData) == "function" then
+            local lib, data = discData()
+            if lib and lib.getConfig and data and data.Data then
+                local rc = lib.getConfig("RangeUpgradeConfig")
+                local lvl = tonumber(data.Data.RangeLevel) or 1
+                if rc and rc.GetRadiusForLevel then
+                    local r = rc:GetRadiusForLevel("World0", lvl)
+                    if type(r) == "number" and r > 0 then return r end
+                end
+            end
+        end
         local range = workspace:FindFirstChild("RangeLv1")
         if not range then return 15 end
         local main = range:FindFirstChild("Main")
@@ -1369,7 +1452,9 @@ local function getPlayerRange()
         if r then return r end
         return 15
     end)
-    return (ok and radius) or 15
+    cachedPlayerRange = (ok and radius) or 15
+    cachedPlayerRangeAt = now
+    return cachedPlayerRange
 end
 
 local function robustClickObject(obj)
@@ -1407,7 +1492,7 @@ local function robustClickObject(obj)
 end
 
 local function MovementGoTo(targetCFrame)
-    local root = getRootPart()
+    local root = tryGetRootPart()
     if not root then return end
     pcall(function()
         root.AssemblyLinearVelocity = Vector3.zero
@@ -1610,6 +1695,7 @@ end
 
 local cachedBridgeMap = nil
 local BridgeNet2Module = nil
+local cachedIsXeno = nil
 
 local function getBridgeNet2Module()
     if BridgeNet2Module then return BridgeNet2Module end
@@ -1629,19 +1715,21 @@ function resolveBridgeId(bridgeName)
         return cachedBridgeMap[bridgeName]
     end
 
-    local isXeno = false
-    if typeof(getgc) == "function" then
-        local testOk, testGc = pcall(getgc, false)
-        if testOk and type(testGc) == "table" then
-            local hasTable = false
-            for _, obj in ipairs(testGc) do
-                if type(obj) == "table" then hasTable = true; break end
+    if cachedIsXeno == nil then
+        cachedIsXeno = false
+        if typeof(getgc) == "function" then
+            local testOk, testGc = pcall(getgc, false)
+            if testOk and type(testGc) == "table" then
+                local hasTable = false
+                for _, obj in ipairs(testGc) do
+                    if type(obj) == "table" then hasTable = true; break end
+                end
+                if not hasTable then cachedIsXeno = true end
             end
-            if not hasTable then isXeno = true end
         end
     end
 
-    if not isXeno then
+    if not cachedIsXeno then
 
         if not cachedBridgeMap then
             cachedBridgeMap = buildBridgeIdentifierMap()
@@ -1802,56 +1890,12 @@ function fireJoinGate()
     return true
 end
 
-function fireJoinTrialEasy()
+function fireJoinTrial(difficulty)
     local event = getBridgeEvent()
     local id = resolveBridgeId("TimeTrialJoin")
     if not event or not id then return false end
     event:FireServer({
-        { __BridgeTuplePayload__ = true, Payload = { "Join", "Easy", n = 2 } },
-        id
-    })
-    return true
-end
-
-function fireJoinTrialMedium()
-    local event = getBridgeEvent()
-    local id = resolveBridgeId("TimeTrialJoin")
-    if not event or not id then return false end
-    event:FireServer({
-        { __BridgeTuplePayload__ = true, Payload = { "Join", "Medium", n = 2 } },
-        id
-    })
-    return true
-end
-
-function fireJoinTrialHard()
-    local event = getBridgeEvent()
-    local id = resolveBridgeId("TimeTrialJoin")
-    if not event or not id then return false end
-    event:FireServer({
-        { __BridgeTuplePayload__ = true, Payload = { "Join", "Hard", n = 2 } },
-        id
-    })
-    return true
-end
-
-function fireJoinTrialInsane()
-    local event = getBridgeEvent()
-    local id = resolveBridgeId("TimeTrialJoin")
-    if not event or not id then return false end
-    event:FireServer({
-        { __BridgeTuplePayload__ = true, Payload = { "Join", "Insane", n = 2 } },
-        id
-    })
-    return true
-end
-
-function fireJoinTrialHalloween()
-    local event = getBridgeEvent()
-    local id = resolveBridgeId("TimeTrialJoin")
-    if not event or not id then return false end
-    event:FireServer({
-        { __BridgeTuplePayload__ = true, Payload = { "Join", "Halloween1", n = 2 } },
+        { __BridgeTuplePayload__ = true, Payload = { "Join", difficulty, n = 2 } },
         id
     })
     return true
@@ -1868,20 +1912,32 @@ function fireCreateGamemode(bridgeName, tuplePayload)
     return true
 end
 
-function fireTombRaidCreate() return fireCreateGamemode("RaidJoin", { "Create", "World1Aldedo", true, n = 3 }) end
-function fireSoulRaidCreate() return fireCreateGamemode("RaidJoin", { "Create", "World10", true, n = 3 }) end
-function fireBeachDefenseCreate() return fireCreateGamemode("DefenseJoin", { "Create", "World8", true, n = 3 }) end
-function fireCloverRaidCreate() return fireCreateGamemode("RaidJoin", { "Create", "World7", true, n = 3 }) end
-function fireInfinityCastleCreate() return fireCreateGamemode("RaidJoin", { "Create", "World6", true, n = 3 }) end
-function fireTitanDefenseCreate() return fireCreateGamemode("DefenseJoin", { "Create", "World4", true, n = 3 }) end
-function fireHeroDefenseCreate() return fireCreateGamemode("DefenseJoin", { "Create", "World13", true, n = 3 }) end
-function fireTimelessRaidCreate() return fireCreateGamemode("RaidJoin", { "Create", "World0", true, n = 3 }) end
-function fireNinjaRaidCreate() return fireCreateGamemode("RaidJoin", { "Create", "World1", true, n = 3 }) end
-function fireSinsRaidCreate() return fireCreateGamemode("RaidJoin", { "Create", "World12", true, n = 3 }) end
-function fireCursedRushCreate() return fireCreateGamemode("BossRushJoin", { "Create", "CursedRush", "V1", true, n = 4 }) end
-function fireKingCursesRushCreate() return fireCreateGamemode("BossRushJoin", { "Create", "CursedRush", "V2", true, n = 4 }) end
-function fireHalloweenRaidCreate() return fireCreateGamemode("RaidJoin", { "Create", "Halloween1", true, n = 3 }) end
-function fireHalloweenRaid2Create() return fireCreateGamemode("RaidJoin", { "Create", "Halloween2", true, n = 3 }) end
+local MODE_FIRE_SPECS = {
+    TombRaid       = { "RaidJoin",     { "Create", "World1Aldedo", true, n = 3 } },
+    SoulRaid       = { "RaidJoin",     { "Create", "World10", true, n = 3 } },
+    BeachDefense   = { "DefenseJoin",  { "Create", "World8", true, n = 3 } },
+    CloverRaid     = { "RaidJoin",     { "Create", "World7", true, n = 3 } },
+    InfinityCastle = { "RaidJoin",     { "Create", "World6", true, n = 3 } },
+    TitanDefense   = { "DefenseJoin",  { "Create", "World4", true, n = 3 } },
+    HeroDefense    = { "DefenseJoin",  { "Create", "World13", true, n = 3 } },
+    TimelessRaid   = { "RaidJoin",     { "Create", "World0", true, n = 3 } },
+    NinjaRaid      = { "RaidJoin",     { "Create", "World1", true, n = 3 } },
+    SinsRaid       = { "RaidJoin",     { "Create", "World12", true, n = 3 } },
+    CursedRush     = { "BossRushJoin", { "Create", "CursedRush", "V1", true, n = 4 } },
+    KingCursesRush = { "BossRushJoin", { "Create", "CursedRush", "V2", true, n = 4 } },
+    ZabanRush      = { "BossRushJoin", { "Create", "ZabanRush", "V1", true, n = 4 } },
+    OwlSuppression = { "RaidJoin",     { "Create", "World16", true, n = 3 } },
+    SanctuaryPast  = { "RaidJoin",     { "Create", "SanctuaryPast", true, n = 3 } },
+    SanctuaryPresent = { "RaidJoin",   { "Create", "SanctuaryPresent", true, n = 3 } },
+    SanctuaryFuture = { "RaidJoin",    { "Create", "SanctuaryFuture", true, n = 3 } },
+    HalloweenRaid  = { "RaidJoin",     { "Create", "Halloween1", true, n = 3 } },
+    HalloweenRaid2 = { "RaidJoin",     { "Create", "Halloween2", true, n = 3 } },
+}
+local function fireModeById(mode)
+    local spec = MODE_FIRE_SPECS[mode]
+    if spec then return fireCreateGamemode(spec[1], spec[2]) end
+    return false
+end
 
 towerStatusHooked = false
 TOWER_RT = {
@@ -2286,32 +2342,32 @@ function fireTowerJoinCreate()
 end
 
 local GAMEMODE_MODES = {
-    ["Timeless Raid"]      = { fire = fireTimelessRaidCreate, world = 0, auto = "AutoTimelessRaid",      leave = "AutoLeaveTimelessRaid",      value = "LeaveTimelessRaidWave" },
-    ["Ninja Raid"]         = { fire = fireNinjaRaidCreate,    world = 1, auto = "AutoNinjaRaid",         leave = "AutoLeaveNinjaRaid",         value = "LeaveNinjaRaidWave" },
-    ["Titan Wall Defense"] = { fire = fireTitanDefenseCreate, world = 4, auto = "AutoTitanDefense",      leave = "AutoLeaveTitanDefense",      value = "LeaveTitanDefenseWave" },
-    ["Hero Defense"]       = { fire = fireHeroDefenseCreate,  world = 13, auto = "AutoHeroDefense",        leave = "AutoLeaveHeroDefense",        value = "LeaveHeroDefenseWave" },
-    ["Time Trial Easy"]    = { fire = fireJoinTrialEasy,      world = 1, auto = "AutoTrialEasy",         leave = "AutoLeaveTrialEasy",         value = "LeaveTrialEasyRoom" },
-    ["Time Trial Medium"]  = { fire = fireJoinTrialMedium,    world = 1, auto = "AutoTrialMedium",       leave = "AutoLeaveTrialMedium",       value = "LeaveTrialMediumRoom" },
-    ["Time Trial Hard"]    = { fire = fireJoinTrialHard,     world = 1, auto = "AutoTrialHard",         leave = "AutoLeaveTrialHard",         value = "LeaveTrialHardRoom" },
-    InfinityCastle         = { fire = fireInfinityCastleCreate, world = 6, auto = "AutoInfinityCastle",    leave = "AutoLeaveInfinityCastle",    value = "LeaveInfinityCastleWave" },
-    ["Clover Raid"]        = { fire = fireCloverRaidCreate,  world = 7, auto = "AutoCloverRaid",        leave = "AutoLeaveCloverRaid",        value = "LeaveCloverRaidWave" },
-    ["Beach Defense"]      = { fire = fireBeachDefenseCreate, world = 8, auto = "AutoBeachDefense",      leave = "AutoLeaveBeachDefense",      value = "LeaveBeachDefenseWave" },
+    ["Timeless Raid"]      = { fire = function() return fireModeById("TimelessRaid") end, world = 0, auto = "AutoTimelessRaid",      leave = "AutoLeaveTimelessRaid",      value = "LeaveTimelessRaidWave" },
+    ["Ninja Raid"]         = { fire = function() return fireModeById("NinjaRaid") end,    world = 1, auto = "AutoNinjaRaid",         leave = "AutoLeaveNinjaRaid",         value = "LeaveNinjaRaidWave" },
+    ["Titan Wall Defense"] = { fire = function() return fireModeById("TitanDefense") end, world = 4, auto = "AutoTitanDefense",      leave = "AutoLeaveTitanDefense",      value = "LeaveTitanDefenseWave" },
+    ["Hero Defense"]       = { fire = function() return fireModeById("HeroDefense") end,  world = 13, auto = "AutoHeroDefense",        leave = "AutoLeaveHeroDefense",        value = "LeaveHeroDefenseWave" },
+    ["Time Trial Easy"]    = { fire = function() return fireJoinTrial("Easy") end,      world = 1, auto = "AutoTrialEasy",         leave = "AutoLeaveTrialEasy",         value = "LeaveTrialEasyRoom" },
+    ["Time Trial Medium"]  = { fire = function() return fireJoinTrial("Medium") end,    world = 1, auto = "AutoTrialMedium",       leave = "AutoLeaveTrialMedium",       value = "LeaveTrialMediumRoom" },
+    ["Time Trial Hard"]    = { fire = function() return fireJoinTrial("Hard") end,     world = 1, auto = "AutoTrialHard",         leave = "AutoLeaveTrialHard",         value = "LeaveTrialHardRoom" },
+    InfinityCastle         = { fire = function() return fireModeById("InfinityCastle") end, world = 6, auto = "AutoInfinityCastle",    leave = "AutoLeaveInfinityCastle",    value = "LeaveInfinityCastleWave" },
+    ["Clover Raid"]        = { fire = function() return fireModeById("CloverRaid") end,  world = 7, auto = "AutoCloverRaid",        leave = "AutoLeaveCloverRaid",        value = "LeaveCloverRaidWave" },
+    ["Beach Defense"]      = { fire = function() return fireModeById("BeachDefense") end, world = 8, auto = "AutoBeachDefense",      leave = "AutoLeaveBeachDefense",      value = "LeaveBeachDefenseWave" },
     ["Fire City Dungeon"]  = { fire = fireJoinDungeon,       world = 9, auto = "AutoDungeon",           leave = "AutoLeave",                  value = "LeaveRoom" },
-    ["Soul Raid"]          = { fire = fireSoulRaidCreate,    world = 10, auto = "AutoSoulRaid",          leave = "AutoLeaveSoulRaid",          value = "LeaveSoulRaidWave" },
-    ["Tomb Raid"]          = { fire = fireTombRaidCreate,    world = 1, auto = "AutoTombRaid",          leave = "AutoLeaveTombRaid",          value = "LeaveTombRaidWave" },
-    ["Cursed Rush"]        = { fire = fireCursedRushCreate,  world = 11, auto = "AutoCursedRush",        leave = "AutoLeaveCursedRush",        value = "LeaveCursedRushWave" },
-    ["King of Curses Rush"] = { fire = fireKingCursesRushCreate, world = 11, auto = "AutoKingCursesRush", leave = "AutoLeaveKingCursesRush", value = "LeaveKingCursesRushWave" },
-    ["Zaban Rush"]         = { fire = function() return fireCreateGamemode("BossRushJoin", { "Create", "ZabanRush", "V1", true, n = 4 }) end, world = 15, auto = "AutoZabanRush",         leave = "AutoLeaveZabanRush",         value = "LeaveZabanRushWave" },
-    ["Owl Suppression"]    = { fire = function() return fireCreateGamemode("RaidJoin", { "Create", "World16", true, n = 3 }) end, world = 16, auto = "AutoOwlSuppression", leave = "AutoLeaveOwlSuppression", value = "LeaveOwlSuppressionWave" },
-    ["Sanctuary of the Past"] = { fire = function() return fireCreateGamemode("RaidJoin", { "Create", "SanctuaryPast", true, n = 3 }) end, world = 17, auto = "AutoSanctuaryPast", leave = "AutoLeaveSanctuaryPast", value = "LeaveSanctuaryPastWave" },
-    ["Sanctuary of the Present"] = { fire = function() return fireCreateGamemode("RaidJoin", { "Create", "SanctuaryPresent", true, n = 3 }) end, world = 17, auto = "AutoSanctuaryPresent", leave = "AutoLeaveSanctuaryPresent", value = "LeaveSanctuaryPresentWave" },
-    ["Sanctuary of the Future"] = { fire = function() return fireCreateGamemode("RaidJoin", { "Create", "SanctuaryFuture", true, n = 3 }) end, world = 17, auto = "AutoSanctuaryFuture", leave = "AutoLeaveSanctuaryFuture", value = "LeaveSanctuaryFutureWave" },
+    ["Soul Raid"]          = { fire = function() return fireModeById("SoulRaid") end,    world = 10, auto = "AutoSoulRaid",          leave = "AutoLeaveSoulRaid",          value = "LeaveSoulRaidWave" },
+    ["Tomb Raid"]          = { fire = function() return fireModeById("TombRaid") end,    world = 1, auto = "AutoTombRaid",          leave = "AutoLeaveTombRaid",          value = "LeaveTombRaidWave" },
+    ["Cursed Rush"]        = { fire = function() return fireModeById("CursedRush") end,  world = 11, auto = "AutoCursedRush",        leave = "AutoLeaveCursedRush",        value = "LeaveCursedRushWave" },
+    ["King of Curses Rush"] = { fire = function() return fireModeById("KingCursesRush") end, world = 11, auto = "AutoKingCursesRush", leave = "AutoLeaveKingCursesRush", value = "LeaveKingCursesRushWave" },
+    ["Zaban Rush"]         = { fire = function() return fireModeById("ZabanRush") end, world = 15, auto = "AutoZabanRush",         leave = "AutoLeaveZabanRush",         value = "LeaveZabanRushWave" },
+    ["Owl Suppression"]    = { fire = function() return fireModeById("OwlSuppression") end, world = 16, auto = "AutoOwlSuppression", leave = "AutoLeaveOwlSuppression", value = "LeaveOwlSuppressionWave" },
+    ["Sanctuary of the Past"] = { fire = function() return fireModeById("SanctuaryPast") end, world = 17, auto = "AutoSanctuaryPast", leave = "AutoLeaveSanctuaryPast", value = "LeaveSanctuaryPastWave" },
+    ["Sanctuary of the Present"] = { fire = function() return fireModeById("SanctuaryPresent") end, world = 17, auto = "AutoSanctuaryPresent", leave = "AutoLeaveSanctuaryPresent", value = "LeaveSanctuaryPresentWave" },
+    ["Sanctuary of the Future"] = { fire = function() return fireModeById("SanctuaryFuture") end, world = 17, auto = "AutoSanctuaryFuture", leave = "AutoLeaveSanctuaryFuture", value = "LeaveSanctuaryFutureWave" },
     ["Tower"]              = { fire = fireTowerJoinCreate,   world = 14, auto = "AutoTower",             leave = "AutoLeaveTower",             value = "LeaveTowerFloor" },
-    ["Time Trial Insane"]  = { fire = fireJoinTrialInsane,   world = 1, auto = "AutoTrialInsane",        leave = "AutoLeaveTrialInsane",       value = "LeaveTrialInsaneRoom" },
-    ["Sins Raid"]          = { fire = fireSinsRaidCreate,    world = 12, auto = "AutoSinsRaid",          leave = "AutoLeaveSinsRaid",          value = "LeaveSinsRaidWave" },
-    ["Halloween Raid"]     = { fire = fireHalloweenRaidCreate, world = -2, auto = "AutoHalloweenRaid",    leave = "AutoLeaveHalloweenRaid",     value = "LeaveHalloweenRaidWave" },
-    ["Halloween Raid II"]  = { fire = fireHalloweenRaid2Create, world = -3, auto = "AutoHalloweenRaid2",  leave = "AutoLeaveHalloweenRaid2",    value = "LeaveHalloweenRaid2Wave" },
-    ["Halloween Trial"]    = { fire = fireJoinTrialHalloween, world = -2, auto = "AutoTrialHalloween",   leave = "AutoLeaveTrialHalloween",    value = "LeaveTrialHalloweenRoom" },
+    ["Time Trial Insane"]  = { fire = function() return fireJoinTrial("Insane") end,   world = 1, auto = "AutoTrialInsane",        leave = "AutoLeaveTrialInsane",       value = "LeaveTrialInsaneRoom" },
+    ["Sins Raid"]          = { fire = function() return fireModeById("SinsRaid") end,    world = 12, auto = "AutoSinsRaid",          leave = "AutoLeaveSinsRaid",          value = "LeaveSinsRaidWave" },
+    ["Halloween Raid"]     = { fire = function() return fireModeById("HalloweenRaid") end, world = -2, auto = "AutoHalloweenRaid",    leave = "AutoLeaveHalloweenRaid",     value = "LeaveHalloweenRaidWave" },
+    ["Halloween Raid II"]  = { fire = function() return fireModeById("HalloweenRaid2") end, world = -3, auto = "AutoHalloweenRaid2",  leave = "AutoLeaveHalloweenRaid2",    value = "LeaveHalloweenRaid2Wave" },
+    ["Halloween Trial"]    = { fire = function() return fireJoinTrial("Halloween1") end, world = -2, auto = "AutoTrialHalloween",   leave = "AutoLeaveTrialHalloween",    value = "LeaveTrialHalloweenRoom" },
     Gate                   = { fire = fireJoinGate,          world = 5, auto = "AutoGate",              leave = "AutoLeaveGate",              value = "LeaveGateWave" },
 }
 
@@ -3107,7 +3163,7 @@ function discBoot()
                 DISC_FOUND_PARA = Tabs.Farm:AddParagraph({ Title = "Discovered Modes", Content = "No new modes found - all known." })
             end)
         end
-        while task.wait(1) do
+        while task.wait(1.5) do
             pcall(discStatuses)
         end
     end)
@@ -3147,20 +3203,6 @@ local function isModeContext(mode, visibility)
     if not c then return false end
     return visibility ~= nil and string.find(tostring(visibility), c.prefix .. c.match) ~= nil
 end
-
-function isTombRaidContext(visibility) return isModeContext("TombRaid", visibility) end
-function isSoulRaidContext(visibility) return isModeContext("SoulRaid", visibility) end
-function isBeachDefenseContext(visibility) return isModeContext("BeachDefense", visibility) end
-function isTitanDefenseContext(visibility) return isModeContext("TitanDefense", visibility) end
-function isHeroDefenseContext(visibility) return isModeContext("HeroDefense", visibility) end
-function isCloverRaidContext(visibility) return isModeContext("CloverRaid", visibility) end
-function isInfinityCastleContext(visibility) return isModeContext("InfinityCastle", visibility) end
-function isTimelessRaidContext(visibility) return isModeContext("TimelessRaid", visibility) end
-function isNinjaRaidContext(visibility) return isModeContext("NinjaRaid", visibility) end
-function isSinsRaidContext(visibility) return isModeContext("SinsRaid", visibility) end
-function isCursedRushContext(visibility) return isModeContext("CursedRush", visibility) end
-function isHalloweenRaidContext(visibility) return isModeContext("HalloweenRaid", visibility) end
-function isHalloweenRaid2Context(visibility) return isModeContext("HalloweenRaid2", visibility) end
 
 -- ================================================================
 --  [14] TELEPORT / LOADING / HOVER
@@ -3214,17 +3256,22 @@ end
 local farmPauseUntil = 0
 task.spawn(function()  -- teleport loading watcher
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    local lastLoading = nil
-    while task.wait(0.2) do
-        local vis = false
-        pcall(function()
-            local tl = getTeleportLoading()
-            vis = tl ~= nil and tl.Visible == true
-        end)
-        if lastLoading == true and not vis then
-            farmPauseUntil = tick() + 1.5
+    local hookedTL = nil
+    local lastLoading = false
+    while true do
+        local tl = getTeleportLoading()
+        if tl and tl ~= hookedTL then
+            hookedTL = tl
+            lastLoading = tl.Visible == true
+            tl:GetPropertyChangedSignal("Visible"):Connect(function()
+                local vis = tl.Visible == true
+                if lastLoading and not vis then
+                    farmPauseUntil = tick() + 1.5
+                end
+                lastLoading = vis
+            end)
         end
-        lastLoading = vis
+        task.wait(hookedTL and 2 or 0.5)
     end
 end)
 
@@ -3237,13 +3284,18 @@ local function waitForTeleportComplete()
     task.wait(0.2)
 end
 
+local hoverActive = false
+local hoverChar = nil
 local function enableHover()
     pcall(function()
         local char = LocalPlayer.Character
         if not char then return end
         local root = char:FindFirstChild("HumanoidRootPart")
-        local hum = char:FindFirstChildOfClass("Humanoid")
         if not root then return end
+        if hoverActive and hoverChar == char and root:FindFirstChild("FarmHoverVelocity") then
+            return
+        end
+        local hum = char:FindFirstChildOfClass("Humanoid")
         if hum and not hum.PlatformStand then hum.PlatformStand = true end
         local bv = root:FindFirstChild("FarmHoverVelocity")
         if not bv then
@@ -3256,10 +3308,15 @@ local function enableHover()
             bv.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
             bv.Velocity = Vector3.zero
         end
+        hoverActive = true
+        hoverChar = char
     end)
 end
 
 local function disableHover()
+    if not hoverActive then return end
+    hoverActive = false
+    hoverChar = nil
     pcall(function()
         local char = LocalPlayer.Character
         if not char then return end
@@ -3305,63 +3362,111 @@ local function optimalFarmPosition(enemies, typeStr)
     end
 
     local range = getPlayerRange()
+    local rLimit = math.max(1, range * 0.90)
+    local rSq = rLimit * rLimit
+
     local centroid = Vector3.zero
     for _, p in ipairs(positions3D) do centroid = centroid + p end
     centroid = centroid / #positions3D
 
     local allFit = true
     for _, p in ipairs(positions3D) do
-        local dist = (Vector2.new(p.X, p.Z) - Vector2.new(centroid.X, centroid.Z)).Magnitude
-        if dist > range * 0.95 then allFit = false; break end
+        local dx = p.X - centroid.X
+        local dz = p.Z - centroid.Z
+        if (dx * dx + dz * dz) > rSq then allFit = false; break end
     end
     if allFit then
         return CFrame.new(centroid + Vector3.new(0, h, 0)), #positions3D
     end
 
+    local root = tryGetRootPart()
+    local refPos = (root and root.Position) or centroid
+
     local candidates = {}
+    if root then table.insert(candidates, root.Position) end
     for _, p in ipairs(positions3D) do table.insert(candidates, p) end
-    for i = 1, #positions3D do
-        for j = i + 1, #positions3D do
-            table.insert(candidates, (positions3D[i] + positions3D[j]) / 2)
+    if #positions3D <= 20 then
+        for i = 1, #positions3D do
+            for j = i + 1, #positions3D do
+                table.insert(candidates, (positions3D[i] + positions3D[j]) / 2)
+            end
         end
     end
     table.insert(candidates, centroid)
 
     local bestPos = candidates[1]
     local bestCount = 0
+    local bestDistSq = math.huge
 
     for _, candidate in ipairs(candidates) do
         local count = 0
         for _, p in ipairs(positions3D) do
-            local dist = (Vector2.new(p.X, p.Z) - Vector2.new(candidate.X, candidate.Z)).Magnitude
-            if dist <= range * 0.95 then count = count + 1 end
+            local dx = p.X - candidate.X
+            local dz = p.Z - candidate.Z
+            if (dx * dx + dz * dz) <= rSq then count = count + 1 end
         end
-        if count > bestCount then
+        local rdx = candidate.X - refPos.X
+        local rdz = candidate.Z - refPos.Z
+        local distSq = rdx * rdx + rdz * rdz
+        if count > bestCount or (count == bestCount and distSq < bestDistSq) then
             bestCount = count
             bestPos = candidate
-        elseif count == bestCount then
-            if (candidate - centroid).Magnitude < (bestPos - centroid).Magnitude then
-                bestPos = candidate
-            end
+            bestDistSq = distSq
         end
     end
 
     local clusterCenter = Vector3.zero
-    local clusterCount = 0
+    local coveredByBest = 0
     for _, p in ipairs(positions3D) do
-        local dist = (Vector2.new(p.X, p.Z) - Vector2.new(bestPos.X, bestPos.Z)).Magnitude
-        if dist <= range * 0.95 then
+        local dx = p.X - bestPos.X
+        local dz = p.Z - bestPos.Z
+        if (dx * dx + dz * dz) <= rSq then
             clusterCenter = clusterCenter + p
-            clusterCount = clusterCount + 1
+            coveredByBest = coveredByBest + 1
         end
     end
 
-    if clusterCount > 0 then
-        clusterCenter = clusterCenter / clusterCount
-        return CFrame.new(clusterCenter + Vector3.new(0, h, 0)), clusterCount
-    else
-        return CFrame.new(bestPos + Vector3.new(0, h, 0)), 1
+    if coveredByBest > 0 then
+        clusterCenter = clusterCenter / coveredByBest
+        local verifiedCount = 0
+        for _, p in ipairs(positions3D) do
+            local dx = p.X - clusterCenter.X
+            local dz = p.Z - clusterCenter.Z
+            if (dx * dx + dz * dz) <= rSq then
+                verifiedCount = verifiedCount + 1
+            end
+        end
+        if verifiedCount >= bestCount then
+            return CFrame.new(clusterCenter + Vector3.new(0, h, 0)), verifiedCount
+        end
     end
+
+    return CFrame.new(bestPos + Vector3.new(0, h, 0)), bestCount
+end
+
+local function countAliveEnemies(folder)
+    if not folder then return 0 end
+    local count = 0
+    for _, e in ipairs(folder:GetChildren()) do
+        if isEnemyAlive(e) then count = count + 1 end
+    end
+    return count
+end
+
+local function updateHealthStall(currentHealth, lastHealth, lastChangeTime, isDropping, dropStartTime, now)
+    if currentHealth ~= lastHealth and currentHealth > 0 then
+        lastHealth = currentHealth
+        lastChangeTime = now
+    end
+    if not isDropping and (now - lastChangeTime > 5.0) then
+        isDropping = true
+        dropStartTime = now
+    end
+    if isDropping and (now - dropStartTime > 2.0) then
+        isDropping = false
+        lastChangeTime = now
+    end
+    return lastHealth, lastChangeTime, isDropping, dropStartTime
 end
 
 local function waitForWaveSpawn(folder, expectedCount)
@@ -3383,7 +3488,7 @@ local function waitForWaveSpawn(folder, expectedCount)
     local lastCount = #targets
 
     while tick() - stableTime < 0.6 do
-        task.wait(0.01)
+        task.wait(0.03)
         targets = getAlive()
         if #targets >= expectedCount then return targets
         elseif #targets > lastCount then
@@ -3395,17 +3500,105 @@ local function waitForWaveSpawn(folder, expectedCount)
 end
 
 local function farmEnemies(targets, typeStr, zoneStr, checkEnabledFunc, folder)
+    if typeStr == "Tower" or (type(modeKind) == "function" and modeKind(typeStr) == "Tower") then
+        disableHover()
+        return
+    end
+
     local originalCheck = checkEnabledFunc
     checkEnabledFunc = function()
         if isMultiplayerPaused() then return false end
         return originalCheck()
     end
 
-    local useOptimal = true
-    if typeStr == "Farm" then
-        useOptimal = (Options.PerfectPosition and Options.PerfectPosition.Value) or false
+    if typeStr ~= "Farm" then
+        if #targets == 0 then return end
+
+        local aliveTargets = {}
+        for _, e in ipairs(targets) do
+            if isEnemyAlive(e) then table.insert(aliveTargets, e) end
+        end
+        if #aliveTargets == 0 then return end
+
+        local root = tryGetRootPart()
+        if not root then return end
+
+        local range = getPlayerRange()
+        local rLimit = math.max(1, range * 0.90)
+        local rSq = rLimit * rLimit
+
+        local function hasEnemyInRange(list, pos)
+            if not list then return false end
+            for _, enemy in ipairs(list) do
+                if isEnemyAlive(enemy) then
+                    local ecf = getObjectCFrame(enemy)
+                    if ecf then
+                        local dx = ecf.Position.X - pos.X
+                        local dz = ecf.Position.Z - pos.Z
+                        if (dx * dx + dz * dz) <= rSq then
+                            return true
+                        end
+                    end
+                end
+            end
+            return false
+        end
+
+        local rootPos = root.Position
+        local currentCovered = 0
+        for _, e in ipairs(aliveTargets) do
+            local cf = getObjectCFrame(e)
+            if cf then
+                local dx = cf.Position.X - rootPos.X
+                local dz = cf.Position.Z - rootPos.Z
+                if (dx * dx + dz * dz) <= rSq then
+                    currentCovered = currentCovered + 1
+                end
+            end
+        end
+
+        local moved = false
+        local anchorCF = nil
+        local anchorPos = rootPos
+
+        if currentCovered < #aliveTargets then
+            local tcf, coveredCount = optimalFarmPosition(aliveTargets, typeStr)
+            if tcf and (currentCovered == 0 or coveredCount > currentCovered) then
+                moved = true
+                anchorCF = tcf
+                anchorPos = tcf.Position
+                enableHover()
+                MovementGoTo(anchorCF)
+            end
+        end
+
+        local startTime = tick()
+        while checkEnabledFunc() do
+            local curRoot = tryGetRootPart()
+            if moved and anchorCF and curRoot then
+                local dx = curRoot.Position.X - anchorPos.X
+                local dz = curRoot.Position.Z - anchorPos.Z
+                if (dx * dx + dz * dz) > 4 then
+                    enableHover()
+                    MovementGoTo(anchorCF)
+                end
+            end
+
+            local checkPos = (moved and anchorPos) or (curRoot and curRoot.Position) or anchorPos
+            local anyInRange = hasEnemyInRange(aliveTargets, checkPos)
+                or (folder and hasEnemyInRange(folder:GetChildren(), checkPos) or false)
+            if not anyInRange then break end
+            if tick() - startTime >= 2.5 then break end
+            task.wait(0.05)
+        end
+
+        if not checkEnabledFunc() then
+            disableHover()
+        end
+        return
     end
 
+    local useOptimal = (Options.PerfectPosition and Options.PerfectPosition.Value) or false
     local isHoverEnabled = getHoverState(typeStr)
 
     if #targets > 0 then
@@ -3414,10 +3607,10 @@ local function farmEnemies(targets, typeStr, zoneStr, checkEnabledFunc, folder)
         local isFastTeleport = (Options.FastTeleportFarm and Options.FastTeleportFarm.Value) or false
         if isFastTeleport then
             if useOptimal then
-                local tcf, coveredCount = optimalFarmPosition(targets, typeStr)
+                local tcf = optimalFarmPosition(targets, typeStr)
                 if tcf then
                     MovementGoTo(tcf)
-                    task.wait(0.01)
+                    task.wait(0.03)
                     return
                 end
             end
@@ -3455,20 +3648,10 @@ local function farmEnemies(targets, typeStr, zoneStr, checkEnabledFunc, folder)
                     if isEnemyAlive(e) then currentHealthTotal = currentHealthTotal + getEnemyHealth(e) end
                 end
 
-                if currentHealthTotal ~= lastHealthTotal and currentHealthTotal > 0 then
-                    lastHealthTotal = currentHealthTotal
-                    lastHealthChangeTime = tick()
-                end
-
-                if not isDropping and (tick() - lastHealthChangeTime > 5.0) then
-                    isDropping = true
-                    dropStartTime = tick()
-                end
-
-                if isDropping and (tick() - dropStartTime > 2.0) then
-                    isDropping = false
-                    lastHealthChangeTime = tick()
-                end
+                local now = tick()
+                lastHealthTotal, lastHealthChangeTime, isDropping, dropStartTime = updateHealthStall(
+                    currentHealthTotal, lastHealthTotal, lastHealthChangeTime, isDropping, dropStartTime, now
+                )
 
                 isHoverEnabled = getHoverState(typeStr)
                 if isHoverEnabled and not isDropping then
@@ -3479,38 +3662,26 @@ local function farmEnemies(targets, typeStr, zoneStr, checkEnabledFunc, folder)
                     MovementGoTo(tcf - Vector3.new(0, getFarmHeightForType(typeStr), 0))
                 end
 
-                if folder then
-                    local currentCount = 0
-                    for _, e in ipairs(folder:GetChildren()) do
-                        if isEnemyAlive(e) then currentCount = currentCount + 1 end
-                    end
-                    if currentCount > initialCount then break end
-                end
+                if folder and countAliveEnemies(folder) > initialCount then break end
 
                 local anyCoveredAlive = false
                 for _, enemy in ipairs(targets) do
                     if isEnemyAlive(enemy) then
                         local ecf = getObjectCFrame(enemy)
                         if ecf then
-                            local dist = (Vector2.new(ecf.Position.X, ecf.Position.Z) - Vector2.new(tcf.Position.X, tcf.Position.Z)).Magnitude
-                            if dist <= range * 0.95 then anyCoveredAlive = true; break end
+                            local dx = ecf.Position.X - tcf.Position.X
+                            local dz = ecf.Position.Z - tcf.Position.Z
+                            if (dx * dx + dz * dz) <= (range * 0.95) * (range * 0.95) then anyCoveredAlive = true; break end
                         end
                     end
                 end
                 if not anyCoveredAlive then break end
-                task.wait(0.01)
+                task.wait(0.035)
             end
         else
             for _, enemy in ipairs(targets) do
                 if not checkEnabledFunc() then break end
-
-                if folder then
-                    local currentCount = 0
-                    for _, e in ipairs(folder:GetChildren()) do
-                        if isEnemyAlive(e) then currentCount = currentCount + 1 end
-                    end
-                    if currentCount > initialCount then break end
-                end
+                if folder and countAliveEnemies(folder) > initialCount then break end
 
                 local lastHealth = getEnemyHealth(enemy)
                 local lastHealthChangeTime = tick()
@@ -3519,43 +3690,27 @@ local function farmEnemies(targets, typeStr, zoneStr, checkEnabledFunc, folder)
 
                 while isEnemyAlive(enemy) and checkEnabledFunc() do
                     local currentHealth = getEnemyHealth(enemy)
-                    if currentHealth ~= lastHealth and currentHealth > 0 then
-                        lastHealth = currentHealth
-                        lastHealthChangeTime = tick()
-                    end
-
-                    if not isDropping and (tick() - lastHealthChangeTime > 5.0) then
-                        isDropping = true
-                        dropStartTime = tick()
-                    end
-
-                    if isDropping and (tick() - dropStartTime > 2.0) then
-                        isDropping = false
-                        lastHealthChangeTime = tick()
-                    end
+                    local now = tick()
+                    lastHealth, lastHealthChangeTime, isDropping, dropStartTime = updateHealthStall(
+                        currentHealth, lastHealth, lastHealthChangeTime, isDropping, dropStartTime, now
+                    )
 
                     isHoverEnabled = getHoverState(typeStr)
                     if isHoverEnabled and not isDropping then enableHover() else disableHover() end
 
-                    if folder then
-                        local currentCount = 0
-                        for _, e in ipairs(folder:GetChildren()) do
-                            if isEnemyAlive(e) then currentCount = currentCount + 1 end
-                        end
-                        if currentCount > initialCount then break end
-                    end
+                    if folder and countAliveEnemies(folder) > initialCount then break end
 
                     local cf = getObjectCFrame(enemy)
                     if cf then
                         local heightOffset = (isHoverEnabled and not isDropping) and getFarmHeightForType(typeStr) or 0
                         MovementGoTo(cf + Vector3.new(0, heightOffset, 0))
                     end
-                    task.wait(0.01)
+                    task.wait(0.035)
                 end
             end
         end
     else
-        if typeStr == "Farm" then disableHover() else enableHover() end
+        disableHover()
     end
 end
 
@@ -3804,15 +3959,16 @@ function detectDungeon() return genericDetectMode(DETECT_CFG.Dungeon) end
 function detectGate() return genericDetectMode(DETECT_CFG.Gate) end
 function detectTrial(difficulty) return genericDetectMode(DETECT_CFG.Trial, difficulty) end
 
-local function genericDetectRaidOrDefense(contextCheckFn, containerName, prefixPattern, matchPattern)
+local function genericDetectRaidOrDefense(modeOrFn, containerName, prefixPattern, matchPattern, visibility)
     local inMode, folder = false, nil
     pcall(function()
-        local visibility = LocalPlayer:GetAttribute("VisibilityContext")
-        if contextCheckFn(visibility) then
+        local vis = visibility ~= nil and visibility or LocalPlayer:GetAttribute("VisibilityContext")
+        local matched = type(modeOrFn) == "function" and modeOrFn(vis) or isModeContext(modeOrFn, vis)
+        if matched then
             inMode = true
             local container = workspace:FindFirstChild(containerName)
             if container then
-                local worldName = tostring(visibility):match(prefixPattern)
+                local worldName = tostring(vis):match(prefixPattern)
                 if worldName and container:FindFirstChild(worldName) then
                     folder = container[worldName]:FindFirstChild("Enemies")
                 end
@@ -3829,31 +3985,17 @@ local function genericDetectRaidOrDefense(contextCheckFn, containerName, prefixP
     return inMode, folder
 end
 
-function detectTombRaid() return genericDetectRaidOrDefense(isTombRaidContext, "RaidArenas", "^Raid:(.+)", "^World1Aldedo") end
-function detectSoulRaid() return genericDetectRaidOrDefense(isSoulRaidContext, "RaidArenas", "^Raid:(.+)", "^World10") end
-function detectBeachDefense() return genericDetectRaidOrDefense(isBeachDefenseContext, "DefenseArenas", "^Defense:(.+)", "^World8") end
-function detectTitanDefense() return genericDetectRaidOrDefense(isTitanDefenseContext, "DefenseArenas", "^Defense:(.+)", "^World4") end
-function detectHeroDefense() return genericDetectRaidOrDefense(isHeroDefenseContext, "DefenseArenas", "^Defense:(.+)", "^World13") end
-function detectCloverRaid() return genericDetectRaidOrDefense(isCloverRaidContext, "RaidArenas", "^Raid:(.+)", "^World7") end
-function detectInfinityCastle() return genericDetectRaidOrDefense(isInfinityCastleContext, "RaidArenas", "^Raid:(.+)", "^World6") end
-function detectTimelessRaid() return genericDetectRaidOrDefense(isTimelessRaidContext, "RaidArenas", "^Raid:(.+)", "^World0") end
-function detectNinjaRaid() return genericDetectRaidOrDefense(isNinjaRaidContext, "RaidArenas", "^Raid:(.+)", "^World1_") end
-function detectSinsRaid() return genericDetectRaidOrDefense(isSinsRaidContext, "RaidArenas", "^Raid:(.+)", "^World12") end
-function detectHalloweenRaid() return genericDetectRaidOrDefense(isHalloweenRaidContext, "RaidArenas", "^Raid:(.+)", "^Halloween1") end
-function detectHalloweenRaid2() return genericDetectRaidOrDefense(isHalloweenRaid2Context, "RaidArenas", "^Raid:(.+)", "^Halloween2") end
-
-function detectCursedRush()
+local function detectCursedRush(visibility)
     local inCursed = false
     local arena = nil
 
     pcall(function()
-        local visibility = LocalPlayer:GetAttribute("VisibilityContext")
-        if visibility and string.find(visibility, "^BossRush:CursedRush") then
+        local vis = visibility ~= nil and visibility or LocalPlayer:GetAttribute("VisibilityContext")
+        if vis and string.find(vis, "^BossRush:CursedRush") then
             inCursed = true
             local bossArenas = workspace:FindFirstChild("BossRushArenas")
             if bossArenas then
-
-                local arenaName = visibility:match("^BossRush:(.+)")
+                local arenaName = vis:match("^BossRush:(.+)")
                 if arenaName then
                     arena = bossArenas:FindFirstChild(arenaName)
                 end
@@ -3961,208 +4103,189 @@ local ALL_MODES = { "Dungeon", "Gate", "TombRaid", "SoulRaid", "BeachDefense", "
 --  [18] STATE WATCH LOOP
 -- ================================================================
 
+local MODE_AUTO_KEY = {
+    Dungeon = "AutoDungeon", Gate = "AutoGate",
+    TombRaid = "AutoTombRaid", SoulRaid = "AutoSoulRaid",
+    BeachDefense = "AutoBeachDefense", CloverRaid = "AutoCloverRaid",
+    InfinityCastle = "AutoInfinityCastle", TitanDefense = "AutoTitanDefense",
+    HeroDefense = "AutoHeroDefense", TimelessRaid = "AutoTimelessRaid",
+    NinjaRaid = "AutoNinjaRaid", SinsRaid = "AutoSinsRaid",
+    CursedRush = "AutoCursedRush", KingCursesRush = "AutoKingCursesRush",
+    TrialEasy = "AutoTrialEasy", TrialMedium = "AutoTrialMedium",
+    TrialHard = "AutoTrialHard", TrialInsane = "AutoTrialInsane",
+    OwlSuppression = "AutoOwlSuppression", SanctuaryPast = "AutoSanctuaryPast",
+    SanctuaryPresent = "AutoSanctuaryPresent", SanctuaryFuture = "AutoSanctuaryFuture",
+    ZabanRush = "AutoZabanRush", Tower = "AutoTower",
+    HalloweenRaid = "AutoHalloweenRaid", HalloweenRaid2 = "AutoHalloweenRaid2",
+    TrialHalloween = "AutoTrialHalloween",
+}
+local function isModeAutoEnabled(mode)
+    local k = MODE_AUTO_KEY[mode] or modeAutoKey(mode)
+    return k ~= nil and Options[k] and Options[k].Value == true
+end
+
+local RAID_DEF_SPECS = {
+    { mode = "TombRaid",         container = "RaidArenas",    prefix = "^Raid:(.+)",    pat = "^World1Aldedo" },
+    { mode = "SoulRaid",         container = "RaidArenas",    prefix = "^Raid:(.+)",    pat = "^World10" },
+    { mode = "BeachDefense",     container = "DefenseArenas", prefix = "^Defense:(.+)", pat = "^World8" },
+    { mode = "CloverRaid",       container = "RaidArenas",    prefix = "^Raid:(.+)",    pat = "^World7" },
+    { mode = "InfinityCastle",   container = "RaidArenas",    prefix = "^Raid:(.+)",    pat = "^World6" },
+    { mode = "TitanDefense",     container = "DefenseArenas", prefix = "^Defense:(.+)", pat = "^World4" },
+    { mode = "HeroDefense",      container = "DefenseArenas", prefix = "^Defense:(.+)", pat = "^World13" },
+    { mode = "TimelessRaid",     container = "RaidArenas",    prefix = "^Raid:(.+)",    pat = "^World0" },
+    { mode = "NinjaRaid",        container = "RaidArenas",    prefix = "^Raid:(.+)",    pat = "^World1_" },
+    { mode = "SinsRaid",         container = "RaidArenas",    prefix = "^Raid:(.+)",    pat = "^World12" },
+    { mode = "HalloweenRaid",    container = "RaidArenas",    prefix = "^Raid:(.+)",    pat = "^Halloween1" },
+    { mode = "HalloweenRaid2",   container = "RaidArenas",    prefix = "^Raid:(.+)",    pat = "^Halloween2" },
+    { mode = "OwlSuppression",   container = "RaidArenas",    prefix = "^Raid:(.+)",    pat = "^World16" },
+    { mode = "SanctuaryPast",    container = "RaidArenas",    prefix = "^Raid:(.+)",    pat = "^SanctuaryPast" },
+    { mode = "SanctuaryPresent", container = "RaidArenas",    prefix = "^Raid:(.+)",    pat = "^SanctuaryPresent" },
+    { mode = "SanctuaryFuture",  container = "RaidArenas",    prefix = "^Raid:(.+)",    pat = "^SanctuaryFuture" },
+}
+local TRIAL_SPECS = {
+    { mode = "TrialEasy",      diff = "Easy" },
+    { mode = "TrialMedium",    diff = "Medium" },
+    { mode = "TrialHard",      diff = "Hard" },
+    { mode = "TrialInsane",    diff = "Insane" },
+    { mode = "TrialHalloween", diff = "Halloween1" },
+}
+
 task.spawn(function()  -- mode detect + state update
     if setthreadidentity then pcall(setthreadidentity, 8) end
+    local lastSlowCheck = 0
     while task.wait(0.3) do
         if isMultiplayerPaused() then
             disableHover()
             continue
         end
 
-        local inDungeon, dungeonFolder = detectDungeon()
-        local inGate, gateFolder = detectGate()
-        local inTombRaid, tombRaidFolder = detectTombRaid()
-        local inSoulRaid, soulRaidFolder = detectSoulRaid()
-        local inBeachDefense, beachDefenseFolder = detectBeachDefense()
-        local inCloverRaid, cloverRaidFolder = detectCloverRaid()
-        local inInfinityCastle, infinityCastleFolder = detectInfinityCastle()
-        local inTitanDefense, titanDefenseFolder = detectTitanDefense()
-        local inHeroDefense, heroDefenseFolder = detectHeroDefense()
-        local inTimelessRaid, timelessRaidFolder = detectTimelessRaid()
-        local inNinjaRaid, ninjaRaidFolder = detectNinjaRaid()
-        local inSinsRaid, sinsRaidFolder = detectSinsRaid()
-        local inCursedRush = false
-        local inKingCursesRush = false
-        local cursedRushFolder = nil
-        local bossRushVis = isCursedRushContext(LocalPlayer:GetAttribute("VisibilityContext"))
-        if bossRushVis then
-            local _, arena = detectCursedRush()
-            cursedRushFolder = arena and arena:FindFirstChild("Enemies")
+        local vis = LocalPlayer:GetAttribute("VisibilityContext")
+        local vs = vis and tostring(vis) or ""
+        local isWorldLobby = string.find(vs, "^World:") ~= nil
 
-            local modeId = nil
-            if arena then
-                modeId = arena:GetAttribute("BossRushModeId")
-            end
-            if modeId == "V2" then
-                inKingCursesRush = true
-            else
-                inCursedRush = true
-            end
-        end
-        local trialRecovery = State.trialRecoveryUntil and tick() < State.trialRecoveryUntil
-        local inTrialEasy, trialEasyFolder = false, nil
-        local inTrialMedium, trialMediumFolder = false, nil
-        local inTrialHard, trialHardFolder = false, nil
-        local inTrialInsane, trialInsaneFolder = false, nil
-        local inTrialHalloween, trialHalloweenFolder = false, nil
-        if not trialRecovery then
-            inTrialEasy, trialEasyFolder = detectTrial("Easy")
-            inTrialMedium, trialMediumFolder = detectTrial("Medium")
-            inTrialHard, trialHardFolder = detectTrial("Hard")
-            inTrialInsane, trialInsaneFolder = detectTrial("Insane")
-            inTrialHalloween, trialHalloweenFolder = detectTrial("Halloween1")
-        end
-        local inHalloweenRaid, halloweenRaidFolder = detectHalloweenRaid()
-        local inHalloweenRaid2, halloweenRaid2Folder = detectHalloweenRaid2()
-        local inOwlSuppression, owlSuppressionFolder = genericDetectRaidOrDefense(function(vis) return isModeContext("OwlSuppression", vis) end, "RaidArenas", "^Raid:(.+)", "^World16")
-        local inSanctuaryPast, sanctuaryPastFolder = genericDetectRaidOrDefense(function(vis) return isModeContext("SanctuaryPast", vis) end, "RaidArenas", "^Raid:(.+)", "^SanctuaryPast")
-        local inSanctuaryPresent, sanctuaryPresentFolder = genericDetectRaidOrDefense(function(vis) return isModeContext("SanctuaryPresent", vis) end, "RaidArenas", "^Raid:(.+)", "^SanctuaryPresent")
-        local inSanctuaryFuture, sanctuaryFutureFolder = genericDetectRaidOrDefense(function(vis) return isModeContext("SanctuaryFuture", vis) end, "RaidArenas", "^Raid:(.+)", "^SanctuaryFuture")
-        local inZabanRush, zabanRushFolder = false, nil
-        pcall(function()
-            local visibility = LocalPlayer:GetAttribute("VisibilityContext")
-            if visibility and string.find(tostring(visibility), "^BossRush:ZabanRush") then
-                inZabanRush = true
-                local container = workspace:FindFirstChild("BossRushArenas")
-                if container then
-                    local arenaName = tostring(visibility):match("^BossRush:(.+)")
-                    local arena = arenaName and container:FindFirstChild(arenaName)
-                    zabanRushFolder = arena and arena:FindFirstChild("Enemies")
-                    if not zabanRushFolder then
-                        for _, a in ipairs(container:GetChildren()) do
-                            if string.find(a.Name, "ZabanRush") and a:FindFirstChild("Enemies") then
-                                zabanRushFolder = a.Enemies; break
-                            end
+        local detectedMode, detectedFolder = nil, nil
+        local inFlags = {}
+
+        if isWorldLobby then
+            -- Fast GUI fallback only if one of the arena GUIs is visibly active
+            local pGui = LocalPlayer:FindFirstChild("PlayerGui")
+            if pGui then
+                local dg = pGui:FindFirstChild("DungeonGui")
+                if dg and dg.Enabled and dg:FindFirstChild("Main") and dg.Main.Visible then
+                    local ok, f = detectDungeon()
+                    if ok then detectedMode, detectedFolder = "Dungeon", f end
+                end
+                if not detectedMode then
+                    local rg = pGui:FindFirstChild("RaidGui")
+                    if rg and rg.Enabled and rg:FindFirstChild("Main") and rg.Main.Visible then
+                        local ok, f = detectGate()
+                        if ok then detectedMode, detectedFolder = "Gate", f end
+                    end
+                end
+                if not detectedMode and not (State.trialRecoveryUntil and tick() < State.trialRecoveryUntil) then
+                    local tg = pGui:FindFirstChild("TrialGui")
+                    if tg and tg.Enabled and tg:FindFirstChild("Main") and tg.Main.Visible then
+                        for _, ts in ipairs(TRIAL_SPECS) do
+                            local ok, f = detectTrial(ts.diff)
+                            if ok then detectedMode, detectedFolder = ts.mode, f; break end
                         end
                     end
                 end
-            end
-        end)
-        local inTower, towerFolder = false, nil
-        pcall(function()
-            local visibility = LocalPlayer:GetAttribute("VisibilityContext")
-            if visibility and string.find(tostring(visibility), "^Tower:World14") then
-                inTower = true
-                local container = workspace:FindFirstChild("TowerArenas")
-                if container then
-                    local arenaName = tostring(visibility):match("^Tower:(.+)")
-                    local arena = arenaName and container:FindFirstChild(arenaName)
-                    towerFolder = arena and arena:FindFirstChild("Enemies")
-                    if not towerFolder then
-                        for _, a in ipairs(container:GetChildren()) do
-                            if string.find(a.Name, "^World14") and a:FindFirstChild("Enemies") then towerFolder = a.Enemies; break end
-                        end
-                    end
-                end
-            elseif not (visibility and string.find(tostring(visibility), "^Tower:")) then
-                local gui = LocalPlayer.PlayerGui:FindFirstChild("TowerGui")
-                if gui and gui.Enabled then
-                    local main = gui:FindFirstChild("Main")
-                    if main and main.Visible then
+                if not detectedMode then
+                    local twg = pGui:FindFirstChild("TowerGui")
+                    if twg and twg.Enabled and twg:FindFirstChild("Main") and twg.Main.Visible then
                         local container = workspace:FindFirstChild("TowerArenas")
                         if container then
                             for _, a in ipairs(container:GetChildren()) do
                                 if string.find(a.Name, "^World14") and a:FindFirstChild("Enemies") then
-                                    inTower = true; towerFolder = a.Enemies; break
+                                    detectedMode, detectedFolder = "Tower", a.Enemies; break
                                 end
                             end
                         end
                     end
                 end
             end
-        end)
-
-        if inDungeon then
-            State.currentMode = "Dungeon"
-            State.enemiesFolder = dungeonFolder
-        elseif inGate then
-            State.currentMode = "Gate"
-            State.enemiesFolder = gateFolder
-        elseif inTombRaid then
-            State.currentMode = "TombRaid"
-            State.enemiesFolder = tombRaidFolder
-        elseif inSoulRaid then
-            State.currentMode = "SoulRaid"
-            State.enemiesFolder = soulRaidFolder
-        elseif inBeachDefense then
-            State.currentMode = "BeachDefense"
-            State.enemiesFolder = beachDefenseFolder
-        elseif inCloverRaid then
-            State.currentMode = "CloverRaid"
-            State.enemiesFolder = cloverRaidFolder
-        elseif inInfinityCastle then
-            State.currentMode = "InfinityCastle"
-            State.enemiesFolder = infinityCastleFolder
-        elseif inTitanDefense then
-            State.currentMode = "TitanDefense"
-            State.enemiesFolder = titanDefenseFolder
-        elseif inHeroDefense then
-            State.currentMode = "HeroDefense"
-            State.enemiesFolder = heroDefenseFolder
-        elseif inTimelessRaid then
-            State.currentMode = "TimelessRaid"
-            State.enemiesFolder = timelessRaidFolder
-        elseif inNinjaRaid then
-            State.currentMode = "NinjaRaid"
-            State.enemiesFolder = ninjaRaidFolder
-        elseif inSinsRaid then
-            State.currentMode = "SinsRaid"
-            State.enemiesFolder = sinsRaidFolder
-        elseif inCursedRush then
-            State.currentMode = "CursedRush"
-            State.enemiesFolder = cursedRushFolder
-        elseif inKingCursesRush then
-            State.currentMode = "KingCursesRush"
-            State.enemiesFolder = cursedRushFolder
-        elseif inTrialEasy then
-            State.currentMode = "TrialEasy"
-            State.enemiesFolder = trialEasyFolder
-        elseif inTrialMedium then
-            State.currentMode = "TrialMedium"
-            State.enemiesFolder = trialMediumFolder
-        elseif inTrialHard then
-            State.currentMode = "TrialHard"
-            State.enemiesFolder = trialHardFolder
-        elseif inTrialInsane then
-            State.currentMode = "TrialInsane"
-            State.enemiesFolder = trialInsaneFolder
-        elseif inOwlSuppression then
-            State.currentMode = "OwlSuppression"
-            State.enemiesFolder = owlSuppressionFolder
-        elseif inSanctuaryPast then
-            State.currentMode = "SanctuaryPast"
-            State.enemiesFolder = sanctuaryPastFolder
-        elseif inSanctuaryPresent then
-            State.currentMode = "SanctuaryPresent"
-            State.enemiesFolder = sanctuaryPresentFolder
-        elseif inSanctuaryFuture then
-            State.currentMode = "SanctuaryFuture"
-            State.enemiesFolder = sanctuaryFutureFolder
-        elseif inZabanRush then
-            State.currentMode = "ZabanRush"
-            State.enemiesFolder = zabanRushFolder
-        elseif inTower then
-            State.currentMode = "Tower"
-            State.enemiesFolder = towerFolder
-        elseif inHalloweenRaid then
-            State.currentMode = "HalloweenRaid"
-            State.enemiesFolder = halloweenRaidFolder
-        elseif inHalloweenRaid2 then
-            State.currentMode = "HalloweenRaid2"
-            State.enemiesFolder = halloweenRaid2Folder
-        elseif inTrialHalloween then
-            State.currentMode = "TrialHalloween"
-            State.enemiesFolder = trialHalloweenFolder
+            if not detectedMode and #DISCOVERED > 0 then
+                local dEntry, dFolder = discDetectAny()
+                if dEntry then detectedMode, detectedFolder = dEntry.id, dFolder end
+            end
         else
-            local dEntry, dFolder = discDetectAny()
-            if dEntry then
-                State.currentMode = dEntry.id
-                State.enemiesFolder = dFolder
-            else
-                State.currentMode = nil
-                State.enemiesFolder = nil
+            if string.find(vs, "^Dungeon:") then
+                local ok, f = detectDungeon()
+                if ok then detectedMode, detectedFolder = "Dungeon", f end
+            elseif string.find(vs, "^Raid:") then
+                for _, rs in ipairs(RAID_DEF_SPECS) do
+                    if rs.container == "RaidArenas" and isModeContext(rs.mode, vis) then
+                        local ok, f = genericDetectRaidOrDefense(rs.mode, rs.container, rs.prefix, rs.pat, vis)
+                        if ok then detectedMode, detectedFolder = rs.mode, f; break end
+                    end
+                end
+                if not detectedMode then
+                    local ok, f = detectGate()
+                    if ok then detectedMode, detectedFolder = "Gate", f end
+                end
+            elseif string.find(vs, "^Defense:") then
+                for _, rs in ipairs(RAID_DEF_SPECS) do
+                    if rs.container == "DefenseArenas" and isModeContext(rs.mode, vis) then
+                        local ok, f = genericDetectRaidOrDefense(rs.mode, rs.container, rs.prefix, rs.pat, vis)
+                        if ok then detectedMode, detectedFolder = rs.mode, f; break end
+                    end
+                end
+            elseif string.find(vs, "^BossRush:") then
+                if isModeContext("CursedRush", vis) then
+                    local _, arena = detectCursedRush(vis)
+                    detectedFolder = arena and arena:FindFirstChild("Enemies")
+                    local modeId = arena and arena:GetAttribute("BossRushModeId")
+                    detectedMode = (modeId == "V2") and "KingCursesRush" or "CursedRush"
+                elseif string.find(vs, "^BossRush:ZabanRush") then
+                    detectedMode = "ZabanRush"
+                    local container = workspace:FindFirstChild("BossRushArenas")
+                    if container then
+                        local arenaName = vs:match("^BossRush:(.+)")
+                        local arena = arenaName and container:FindFirstChild(arenaName)
+                        detectedFolder = arena and arena:FindFirstChild("Enemies")
+                        if not detectedFolder then
+                            for _, a in ipairs(container:GetChildren()) do
+                                if string.find(a.Name, "ZabanRush") and a:FindFirstChild("Enemies") then
+                                    detectedFolder = a.Enemies; break
+                                end
+                            end
+                        end
+                    end
+                end
+            elseif string.find(vs, "^Trial:") then
+                if not (State.trialRecoveryUntil and tick() < State.trialRecoveryUntil) then
+                    for _, ts in ipairs(TRIAL_SPECS) do
+                        local ok, f = detectTrial(ts.diff)
+                        if ok then detectedMode, detectedFolder = ts.mode, f; break end
+                    end
+                end
+            elseif string.find(vs, "^Tower:World14") then
+                detectedMode = "Tower"
+                local container = workspace:FindFirstChild("TowerArenas")
+                if container then
+                    local arenaName = vs:match("^Tower:(.+)")
+                    local arena = arenaName and container:FindFirstChild(arenaName)
+                    detectedFolder = arena and arena:FindFirstChild("Enemies")
+                    if not detectedFolder then
+                        for _, a in ipairs(container:GetChildren()) do
+                            if string.find(a.Name, "^World14") and a:FindFirstChild("Enemies") then
+                                detectedFolder = a.Enemies; break
+                            end
+                        end
+                    end
+                end
+            end
+
+            if not detectedMode then
+                local dEntry, dFolder = discDetectAny()
+                if dEntry then detectedMode, detectedFolder = dEntry.id, dFolder end
             end
         end
+
+        State.currentMode = detectedMode
+        State.enemiesFolder = detectedFolder
+        if detectedMode then inFlags[detectedMode] = true end
 
         if not workspace:FindFirstChild("TimeTrialArenas") then
             State.trialRejoinBlock = 0
@@ -4186,24 +4309,22 @@ task.spawn(function()  -- mode detect + state update
             State.trialStuckCount = 0
         end
 
-        State.currentRoom = readCurrentRoom()
-        State.currentWave = readCurrentWave()
-        State.currentTrialRoom = readCurrentTrialRoom()
-        State.currentFloor = readCurrentFloor()
-
-        State.in_Dungeon, State.in_Gate, State.in_TombRaid, State.in_SoulRaid = inDungeon, inGate, inTombRaid, inSoulRaid
-        State.in_BeachDefense, State.in_CloverRaid, State.in_InfinityCastle, State.in_TitanDefense = inBeachDefense, inCloverRaid, inInfinityCastle, inTitanDefense
-        State.in_HeroDefense = inHeroDefense
-        State.in_TimelessRaid, State.in_NinjaRaid, State.in_SinsRaid = inTimelessRaid, inNinjaRaid, inSinsRaid
-        State.in_CursedRush, State.in_KingCursesRush, State.in_TrialEasy = inCursedRush, inKingCursesRush, inTrialEasy
-        State.in_TrialMedium, State.in_TrialHard = inTrialMedium, inTrialHard
-        State.in_TrialInsane, State.in_OwlSuppression = inTrialInsane, inOwlSuppression
-        State.in_SanctuaryPast, State.in_SanctuaryPresent, State.in_SanctuaryFuture = inSanctuaryPast, inSanctuaryPresent, inSanctuaryFuture
-        State.in_ZabanRush, State.in_Tower = inZabanRush, inTower
-        State.in_HalloweenRaid, State.in_HalloweenRaid2, State.in_TrialHalloween = inHalloweenRaid, inHalloweenRaid2, inTrialHalloween
+        if State.currentMode then
+            local cm = State.currentMode
+            State.currentRoom = (cm == "Dungeon" or modeProgKind(cm) == "Room") and readCurrentRoom() or 0
+            State.currentTrialRoom = (cm:match("^Trial") or modeProgKind(cm) == "TrialRoom") and readCurrentTrialRoom() or 0
+            State.currentFloor = (cm == "Tower" or modeProgKind(cm) == "Floor") and readCurrentFloor() or 0
+            State.currentWave = (State.currentRoom == 0 and State.currentTrialRoom == 0 and State.currentFloor == 0) and readCurrentWave() or 0
+        else
+            State.currentRoom = 0
+            State.currentWave = 0
+            State.currentTrialRoom = 0
+            State.currentFloor = 0
+        end
 
         for _, m in ipairs(ALL_MODES) do
-            local flag = State["in_" .. m]
+            local flag = inFlags[m] == true
+            State["in_" .. m] = flag
             if flag and not State.wasIn[m] then
                 State.wasIn[m] = true
                 State.entryTime[m] = tick()
@@ -4216,24 +4337,22 @@ task.spawn(function()  -- mode detect + state update
             end
         end
 
-        local currentMinute = os.date("*t").min
+        local currentMinute = nil
         local function isTimingActive(gamemodeKey)
-            local toggleKey = gamemodeKey .. "TimingToggle"
+            local tog = Options[gamemodeKey .. "TimingToggle"]
+            if not (tog and tog.Value) then return false, false end
+            if not currentMinute then currentMinute = os.date("*t").min end
             local dropKey = gamemodeKey .. "Times"
-            if Options[toggleKey] and Options[toggleKey].Value then
-                local selected = selectedMultiValues(Options[dropKey] and Options[dropKey].Value)
-                for _, timeStr in ipairs(selected) do
-                    local minStr = timeStr:match("xx:(%d+)")
-                    if minStr then
-                        local targetMin = tonumber(minStr)
-                        local diff = currentMinute - targetMin
-                        if diff < 0 then diff = diff + 60 end
-                        if diff == 0 then return true, true end
-                    end
+            local selected = selectedMultiValues(Options[dropKey] and Options[dropKey].Value)
+            for _, timeStr in ipairs(selected) do
+                local minStr = timeStr:match("xx:(%d+)")
+                if minStr then
+                    local diff = currentMinute - tonumber(minStr)
+                    if diff < 0 then diff = diff + 60 end
+                    if diff == 0 then return true, true end
                 end
-                return false, true
             end
-            return false, false
+            return false, true
         end
 
         local tActiveDungeon, tRestrDungeon = isTimingActive("Dungeon")
@@ -4297,9 +4416,9 @@ task.spawn(function()  -- mode detect + state update
             TrialMedium = not tRestrTrialMedium or tActiveTrialMedium,
             TrialHard = not tRestrTrialHard or tActiveTrialHard,
             TrialInsane = not tRestrTrialInsane or tActiveTrialInsane,
-            TrialHalloween = (not tRestrTrialHalloween or tActiveTrialHalloween) and hwModeCanJoin(-2),
-            HalloweenRaid = hwModeCanJoin(-2, "HalloweenKey", 1),
-            HalloweenRaid2 = hwModeCanJoin(-3, "GraveKey", 1),
+            TrialHalloween = (not tRestrTrialHalloween or tActiveTrialHalloween) and (not (Options.AutoTrialHalloween and Options.AutoTrialHalloween.Value) or hwModeCanJoin(-2)),
+            HalloweenRaid = (Options.AutoHalloweenRaid and Options.AutoHalloweenRaid.Value) and hwModeCanJoin(-2, "HalloweenKey", 1) or false,
+            HalloweenRaid2 = (Options.AutoHalloweenRaid2 and Options.AutoHalloweenRaid2.Value) and hwModeCanJoin(-3, "GraveKey", 1) or false,
             TombRaid = true,
             SoulRaid = true,
             BeachDefense = true,
@@ -4317,11 +4436,18 @@ task.spawn(function()  -- mode detect + state update
             SanctuaryPresent = true,
             SanctuaryFuture = true,
             ZabanRush = true,
-            Tower = canJoinTower("World14", "Tower", 14, nil, "TowerUseTicket"),
+            Tower = (Options.AutoTower and Options.AutoTower.Value) and canJoinTower("World14", "Tower", 14, nil, "TowerUseTicket") or false,
         }
 
+        local nowTick = tick()
+        local doSlowDisc = (nowTick - lastSlowCheck >= 1.5)
+        if doSlowDisc then lastSlowCheck = nowTick end
         for _, e in ipairs(DISCOVERED) do
-            canJoin[e.id] = discCanJoin(e)
+            if (Options[e.auto] and Options[e.auto].Value) or doSlowDisc then
+                canJoin[e.id] = discCanJoin(e)
+            else
+                canJoin[e.id] = JOIN_BLOCK[e.id] == nil
+            end
         end
 
         if State.currentMode then
@@ -4410,11 +4536,11 @@ end
 local JOIN_FIRE_MAP = {
     Dungeon = fireJoinDungeon,
     Gate = fireJoinGate,
-    TrialEasy = fireJoinTrialEasy,
-    TrialMedium = fireJoinTrialMedium,
-    TrialHard = fireJoinTrialHard,
-    TrialInsane = fireJoinTrialInsane,
-    TrialHalloween = fireJoinTrialHalloween,
+    TrialEasy = function() return fireJoinTrial("Easy") end,
+    TrialMedium = function() return fireJoinTrial("Medium") end,
+    TrialHard = function() return fireJoinTrial("Hard") end,
+    TrialInsane = function() return fireJoinTrial("Insane") end,
+    TrialHalloween = function() return fireJoinTrial("Halloween1") end,
 }
 
 local GAMEMODE_INVITES = {
@@ -4566,26 +4692,26 @@ task.spawn(function()  -- join: Dungeon/Gate/Trial invites
 end)
 
 SIMPLE_JOIN_MODES = {
-    { mode = "TombRaid", fire = fireTombRaidCreate, ctx = isTombRaidContext },
-    { mode = "SoulRaid", fire = fireSoulRaidCreate, ctx = isSoulRaidContext },
-    { mode = "BeachDefense", fire = fireBeachDefenseCreate, ctx = isBeachDefenseContext },
-    { mode = "CloverRaid", fire = fireCloverRaidCreate, ctx = isCloverRaidContext },
-    { mode = "InfinityCastle", fire = fireInfinityCastleCreate, ctx = isInfinityCastleContext },
-    { mode = "TitanDefense", fire = fireTitanDefenseCreate, ctx = isTitanDefenseContext },
-    { mode = "HeroDefense", fire = fireHeroDefenseCreate, ctx = isHeroDefenseContext },
-    { mode = "TimelessRaid", fire = fireTimelessRaidCreate, ctx = isTimelessRaidContext },
-    { mode = "NinjaRaid", fire = fireNinjaRaidCreate, ctx = isNinjaRaidContext },
-    { mode = "SinsRaid", fire = fireSinsRaidCreate, ctx = isSinsRaidContext },
-    { mode = "CursedRush", fire = fireCursedRushCreate, ctx = isCursedRushContext },
-    { mode = "KingCursesRush", fire = fireKingCursesRushCreate, ctx = isCursedRushContext },
-    { mode = "ZabanRush", fire = function() return fireCreateGamemode("BossRushJoin", { "Create", "ZabanRush", "V1", true, n = 4 }) end, ctx = function(vis) return isModeContext("ZabanRush", vis) end },
-    { mode = "OwlSuppression", fire = function() return fireCreateGamemode("RaidJoin", { "Create", "World16", true, n = 3 }) end, ctx = function(vis) return isModeContext("OwlSuppression", vis) end },
-    { mode = "SanctuaryPast", fire = function() return fireCreateGamemode("RaidJoin", { "Create", "SanctuaryPast", true, n = 3 }) end, ctx = function(vis) return isModeContext("SanctuaryPast", vis) end },
-    { mode = "SanctuaryPresent", fire = function() return fireCreateGamemode("RaidJoin", { "Create", "SanctuaryPresent", true, n = 3 }) end, ctx = function(vis) return isModeContext("SanctuaryPresent", vis) end },
-    { mode = "SanctuaryFuture", fire = function() return fireCreateGamemode("RaidJoin", { "Create", "SanctuaryFuture", true, n = 3 }) end, ctx = function(vis) return isModeContext("SanctuaryFuture", vis) end },
-    { mode = "Tower", fire = fireTowerJoinCreate, ctx = function(vis) return isModeContext("Tower", vis) end },
-    { mode = "HalloweenRaid", fire = fireHalloweenRaidCreate, ctx = isHalloweenRaidContext },
-    { mode = "HalloweenRaid2", fire = fireHalloweenRaid2Create, ctx = isHalloweenRaid2Context },
+    { mode = "TombRaid",         fire = function() return fireModeById("TombRaid") end,         ctx = function(vis) return isModeContext("TombRaid", vis) end },
+    { mode = "SoulRaid",         fire = function() return fireModeById("SoulRaid") end,         ctx = function(vis) return isModeContext("SoulRaid", vis) end },
+    { mode = "BeachDefense",     fire = function() return fireModeById("BeachDefense") end,     ctx = function(vis) return isModeContext("BeachDefense", vis) end },
+    { mode = "CloverRaid",       fire = function() return fireModeById("CloverRaid") end,       ctx = function(vis) return isModeContext("CloverRaid", vis) end },
+    { mode = "InfinityCastle",   fire = function() return fireModeById("InfinityCastle") end,   ctx = function(vis) return isModeContext("InfinityCastle", vis) end },
+    { mode = "TitanDefense",     fire = function() return fireModeById("TitanDefense") end,     ctx = function(vis) return isModeContext("TitanDefense", vis) end },
+    { mode = "HeroDefense",      fire = function() return fireModeById("HeroDefense") end,      ctx = function(vis) return isModeContext("HeroDefense", vis) end },
+    { mode = "TimelessRaid",     fire = function() return fireModeById("TimelessRaid") end,     ctx = function(vis) return isModeContext("TimelessRaid", vis) end },
+    { mode = "NinjaRaid",        fire = function() return fireModeById("NinjaRaid") end,        ctx = function(vis) return isModeContext("NinjaRaid", vis) end },
+    { mode = "SinsRaid",         fire = function() return fireModeById("SinsRaid") end,         ctx = function(vis) return isModeContext("SinsRaid", vis) end },
+    { mode = "CursedRush",       fire = function() return fireModeById("CursedRush") end,       ctx = function(vis) return isModeContext("CursedRush", vis) end },
+    { mode = "KingCursesRush",   fire = function() return fireModeById("KingCursesRush") end,   ctx = function(vis) return isModeContext("CursedRush", vis) end },
+    { mode = "ZabanRush",        fire = function() return fireModeById("ZabanRush") end,        ctx = function(vis) return isModeContext("ZabanRush", vis) end },
+    { mode = "OwlSuppression",   fire = function() return fireModeById("OwlSuppression") end,   ctx = function(vis) return isModeContext("OwlSuppression", vis) end },
+    { mode = "SanctuaryPast",    fire = function() return fireModeById("SanctuaryPast") end,    ctx = function(vis) return isModeContext("SanctuaryPast", vis) end },
+    { mode = "SanctuaryPresent", fire = function() return fireModeById("SanctuaryPresent") end, ctx = function(vis) return isModeContext("SanctuaryPresent", vis) end },
+    { mode = "SanctuaryFuture",  fire = function() return fireModeById("SanctuaryFuture") end,  ctx = function(vis) return isModeContext("SanctuaryFuture", vis) end },
+    { mode = "Tower",            fire = fireTowerJoinCreate,                                    ctx = function(vis) return isModeContext("Tower", vis) end },
+    { mode = "HalloweenRaid",    fire = function() return fireModeById("HalloweenRaid") end,    ctx = function(vis) return isModeContext("HalloweenRaid", vis) end },
+    { mode = "HalloweenRaid2",   fire = function() return fireModeById("HalloweenRaid2") end,   ctx = function(vis) return isModeContext("HalloweenRaid2", vis) end },
 }
 
 function leaveTowerOrBank(mode, currentFloor, targetValue, fromAutoLeave)
@@ -4731,46 +4857,16 @@ end)
 
 task.spawn(function()  -- main farm + leave loop
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(0.01) do
-        if isMultiplayerPaused() then continue end
+    while true do
+        if isMultiplayerPaused() then task.wait(0.3); continue end
 
         local mode = State.currentMode
-        if not mode then continue end
-        if not State.enemiesFolder then continue end
-        if State.hasLeft[mode] then continue end
-
-        local isAutoEnabled = false
-        if mode == "Dungeon" then isAutoEnabled = Options.AutoDungeon and Options.AutoDungeon.Value
-        elseif mode == "Gate" then isAutoEnabled = Options.AutoGate and Options.AutoGate.Value
-        elseif mode == "TombRaid" then isAutoEnabled = Options.AutoTombRaid and Options.AutoTombRaid.Value
-        elseif mode == "SoulRaid" then isAutoEnabled = Options.AutoSoulRaid and Options.AutoSoulRaid.Value
-        elseif mode == "BeachDefense" then isAutoEnabled = Options.AutoBeachDefense and Options.AutoBeachDefense.Value
-        elseif mode == "CloverRaid" then isAutoEnabled = Options.AutoCloverRaid and Options.AutoCloverRaid.Value
-        elseif mode == "InfinityCastle" then isAutoEnabled = Options.AutoInfinityCastle and Options.AutoInfinityCastle.Value
-        elseif mode == "TitanDefense" then isAutoEnabled = Options.AutoTitanDefense and Options.AutoTitanDefense.Value
-        elseif mode == "HeroDefense" then isAutoEnabled = Options.AutoHeroDefense and Options.AutoHeroDefense.Value
-        elseif mode == "TimelessRaid" then isAutoEnabled = Options.AutoTimelessRaid and Options.AutoTimelessRaid.Value
-        elseif mode == "NinjaRaid" then isAutoEnabled = Options.AutoNinjaRaid and Options.AutoNinjaRaid.Value
-        elseif mode == "SinsRaid" then isAutoEnabled = Options.AutoSinsRaid and Options.AutoSinsRaid.Value
-        elseif mode == "CursedRush" then isAutoEnabled = Options.AutoCursedRush and Options.AutoCursedRush.Value
-        elseif mode == "KingCursesRush" then isAutoEnabled = Options.AutoKingCursesRush and Options.AutoKingCursesRush.Value
-        elseif mode == "TrialEasy" then isAutoEnabled = Options.AutoTrialEasy and Options.AutoTrialEasy.Value
-        elseif mode == "TrialMedium" then isAutoEnabled = Options.AutoTrialMedium and Options.AutoTrialMedium.Value
-        elseif mode == "TrialHard" then isAutoEnabled = Options.AutoTrialHard and Options.AutoTrialHard.Value
-        elseif mode == "TrialInsane" then isAutoEnabled = Options.AutoTrialInsane and Options.AutoTrialInsane.Value
-        elseif mode == "OwlSuppression" then isAutoEnabled = Options.AutoOwlSuppression and Options.AutoOwlSuppression.Value
-        elseif mode == "SanctuaryPast" then isAutoEnabled = Options.AutoSanctuaryPast and Options.AutoSanctuaryPast.Value
-        elseif mode == "SanctuaryPresent" then isAutoEnabled = Options.AutoSanctuaryPresent and Options.AutoSanctuaryPresent.Value
-        elseif mode == "SanctuaryFuture" then isAutoEnabled = Options.AutoSanctuaryFuture and Options.AutoSanctuaryFuture.Value
-        elseif mode == "ZabanRush" then isAutoEnabled = Options.AutoZabanRush and Options.AutoZabanRush.Value
-        elseif mode == "Tower" then isAutoEnabled = Options.AutoTower and Options.AutoTower.Value
-        elseif mode == "HalloweenRaid" then isAutoEnabled = Options.AutoHalloweenRaid and Options.AutoHalloweenRaid.Value
-        elseif mode == "HalloweenRaid2" then isAutoEnabled = Options.AutoHalloweenRaid2 and Options.AutoHalloweenRaid2.Value
-        elseif mode == "TrialHalloween" then isAutoEnabled = Options.AutoTrialHalloween and Options.AutoTrialHalloween.Value
-        else
-            local autoKey = modeAutoKey(mode)
-            if autoKey then isAutoEnabled = Options[autoKey] and Options[autoKey].Value end
+        if not mode or not State.enemiesFolder or State.hasLeft[mode] then
+            task.wait(0.25)
+            continue
         end
+
+        local isAutoEnabled = isModeAutoEnabled(mode)
         local shouldLeave = false
 
         if State.promoModePlaying and mode == State.promoPriorityMode then
@@ -4785,12 +4881,18 @@ task.spawn(function()  -- main farm + leave loop
 
         if State.promoModePlaying then
             if mode == State.promoPriorityMode then
-                if not shouldLeave then continue end
+                if not shouldLeave then task.wait(0.15); continue end
             elseif not isAutoEnabled then
+                disableHover()
+                task.wait(0.25)
                 continue
             end
         else
-            if not isAutoEnabled then continue end
+            if not isAutoEnabled then
+                disableHover()
+                task.wait(0.25)
+                continue
+            end
         end
 
         local tl = getTeleportLoading()
@@ -4829,10 +4931,7 @@ task.spawn(function()  -- main farm + leave loop
                 targetValue = tonumber(Options.LeaveGateWave and Options.LeaveGateWave.Value) or 50
             end
             if leaveEnabled and targetValue > 0 then
-                local aliveCount = 0
-                for _, e in ipairs(State.enemiesFolder:GetChildren()) do
-                    if isEnemyAlive(e) then aliveCount = aliveCount + 1 end
-                end
+                local aliveCount = countAliveEnemies(State.enemiesFolder)
                 if State.currentWave > targetValue or (State.currentWave == targetValue and aliveCount == 0) then
                     shouldLeave = true
                     leaveByTarget = true
@@ -4843,12 +4942,7 @@ task.spawn(function()  -- main farm + leave loop
             local leaveEnabled = (Options[leaveModeCfg.opt] and Options[leaveModeCfg.opt].Value) == true
             local targetValue = tonumber(Options[leaveModeCfg.target] and Options[leaveModeCfg.target].Value) or leaveModeCfg.def
             if leaveEnabled and targetValue > 0 then
-                local aliveCount = 0
-                if not leaveModeCfg.noAlive then
-                    for _, e in ipairs(State.enemiesFolder:GetChildren()) do
-                        if isEnemyAlive(e) then aliveCount = aliveCount + 1 end
-                    end
-                end
+                local aliveCount = leaveModeCfg.noAlive and 0 or countAliveEnemies(State.enemiesFolder)
                 local current = tonumber(State[leaveModeCfg.field]) or 0
                 if current > 0 and (current > targetValue or (current == targetValue and (leaveModeCfg.noAlive or aliveCount == 0))) then
                     shouldLeave = true
@@ -4888,73 +4982,52 @@ task.spawn(function()  -- main farm + leave loop
             continue
         end
 
+        if mode == "Tower" or modeKind(mode) == "Tower" then
+            disableHover()
+            task.wait(0.25)
+            continue
+        end
+
         local targets = {}
         pcall(function() targets = waitForWaveSpawn(State.enemiesFolder, 5) end)
         local zoneStr = ""
         if mode == "Dungeon" then
             zoneStr = State.currentRoom > 0 and ("[Room " .. State.currentRoom .. "]") or ""
-        elseif mode == "Gate" or mode == "TombRaid" or mode == "SoulRaid" or mode == "BeachDefense" or mode == "CloverRaid" or mode == "InfinityCastle" or mode == "TitanDefense" or mode == "TimelessRaid" or mode == "CursedRush" or mode == "KingCursesRush" or mode == "NinjaRaid" or mode == "SinsRaid" or mode == "OwlSuppression" or mode == "SanctuaryPast" or mode == "SanctuaryPresent" or mode == "SanctuaryFuture" or mode == "ZabanRush" or mode == "HeroDefense" or mode == "HalloweenRaid" or mode == "HalloweenRaid2" then
-            zoneStr = State.currentWave > 0 and ("[Wave " .. State.currentWave .. "]") or ""
-        elseif mode == "Tower" then
-            zoneStr = State.currentFloor > 0 and ("[Floor " .. State.currentFloor .. "]") or ""
-        elseif mode == "TrialEasy" or mode == "TrialMedium" or mode == "TrialHard" or mode == "TrialInsane" or mode == "TrialHalloween" then
+        elseif mode:match("^Trial") then
             zoneStr = State.currentTrialRoom > 0 and ("[Room " .. State.currentTrialRoom .. "]") or ""
         else
             local pk = modeProgKind(mode)
-            if pk == "Wave" then zoneStr = State.currentWave > 0 and ("[Wave " .. State.currentWave .. "]") or ""
-            elseif pk == "Room" then zoneStr = State.currentRoom > 0 and ("[Room " .. State.currentRoom .. "]") or ""
+            if pk == "Room" then zoneStr = State.currentRoom > 0 and ("[Room " .. State.currentRoom .. "]") or ""
             elseif pk == "TrialRoom" then zoneStr = State.currentTrialRoom > 0 and ("[Room " .. State.currentTrialRoom .. "]") or ""
-            elseif pk == "Floor" then zoneStr = State.currentFloor > 0 and ("[Floor " .. State.currentFloor .. "]") or "" end
+            elseif pk == "Floor" then zoneStr = State.currentFloor > 0 and ("[Floor " .. State.currentFloor .. "]") or ""
+            else zoneStr = State.currentWave > 0 and ("[Wave " .. State.currentWave .. "]") or "" end
         end
 
         local promoOwnsThisMode = State.promoModePlaying and mode == State.promoPriorityMode
         if not promoOwnsThisMode then
             pcall(function()
                 farmEnemies(targets, mode, zoneStr, function()
-                    if mode == "Dungeon" then return Options.AutoDungeon and Options.AutoDungeon.Value
-                    elseif mode == "Gate" then return Options.AutoGate and Options.AutoGate.Value
-                    elseif mode == "TombRaid" then return Options.AutoTombRaid and Options.AutoTombRaid.Value
-                    elseif mode == "SoulRaid" then return Options.AutoSoulRaid and Options.AutoSoulRaid.Value
-                    elseif mode == "BeachDefense" then return Options.AutoBeachDefense and Options.AutoBeachDefense.Value
-                    elseif mode == "CloverRaid" then return Options.AutoCloverRaid and Options.AutoCloverRaid.Value
-                    elseif mode == "InfinityCastle" then return Options.AutoInfinityCastle and Options.AutoInfinityCastle.Value
-                    elseif mode == "TitanDefense" then return Options.AutoTitanDefense and Options.AutoTitanDefense.Value
-                elseif mode == "HeroDefense" then return Options.AutoHeroDefense and Options.AutoHeroDefense.Value
-                    elseif mode == "TimelessRaid" then return Options.AutoTimelessRaid and Options.AutoTimelessRaid.Value
-                    elseif mode == "NinjaRaid" then return Options.AutoNinjaRaid and Options.AutoNinjaRaid.Value
-                    elseif mode == "SinsRaid" then return Options.AutoSinsRaid and Options.AutoSinsRaid.Value
-                    elseif mode == "CursedRush" then return Options.AutoCursedRush and Options.AutoCursedRush.Value
-                    elseif mode == "KingCursesRush" then return Options.AutoKingCursesRush and Options.AutoKingCursesRush.Value
-                    elseif mode == "TrialEasy" then return Options.AutoTrialEasy and Options.AutoTrialEasy.Value
-                    elseif mode == "TrialMedium" then return Options.AutoTrialMedium and Options.AutoTrialMedium.Value
-                    elseif mode == "TrialHard" then return Options.AutoTrialHard and Options.AutoTrialHard.Value
-                    elseif mode == "TrialInsane" then return Options.AutoTrialInsane and Options.AutoTrialInsane.Value
-                    elseif mode == "OwlSuppression" then return Options.AutoOwlSuppression and Options.AutoOwlSuppression.Value
-                    elseif mode == "SanctuaryPast" then return Options.AutoSanctuaryPast and Options.AutoSanctuaryPast.Value
-                    elseif mode == "SanctuaryPresent" then return Options.AutoSanctuaryPresent and Options.AutoSanctuaryPresent.Value
-                    elseif mode == "SanctuaryFuture" then return Options.AutoSanctuaryFuture and Options.AutoSanctuaryFuture.Value
-                    elseif mode == "ZabanRush" then return Options.AutoZabanRush and Options.AutoZabanRush.Value
-                    elseif mode == "Tower" then return Options.AutoTower and Options.AutoTower.Value
-                    elseif mode == "HalloweenRaid" then return Options.AutoHalloweenRaid and Options.AutoHalloweenRaid.Value
-                    elseif mode == "HalloweenRaid2" then return Options.AutoHalloweenRaid2 and Options.AutoHalloweenRaid2.Value
-                    elseif mode == "TrialHalloween" then return Options.AutoTrialHalloween and Options.AutoTrialHalloween.Value
-                    else
-                        local autoKey = modeAutoKey(mode)
-                        if autoKey then return Options[autoKey] and Options[autoKey].Value end
-                    end
-                    return false
+                    return isModeAutoEnabled(mode)
                 end, State.enemiesFolder)
             end)
         end
+        task.wait(0.03)
     end
 end)
 
 task.spawn(function()  -- auto farm loop
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(0.05) do
-        if isMultiplayerPaused() then continue end
+    while true do
+        local isAutoFarmEnabled = Options.AutoFarm and Options.AutoFarm.Value
+        if not isAutoFarmEnabled then
+            disableHover()
+            task.wait(0.35)
+            continue
+        end
+        if isMultiplayerPaused() then task.wait(0.3); continue end
         if questPauseNotify() then
-            pcall(disableHover)
+            disableHover()
+            task.wait(0.3)
             continue
         end
 
@@ -4962,44 +5035,29 @@ task.spawn(function()  -- auto farm loop
 --  [22] AUTO FARM + AUTO RETURN
 -- ================================================================
 
-        local isAutoFarmEnabled = Options.AutoFarm and Options.AutoFarm.Value
-        if not isAutoFarmEnabled then
-            pcall(function()
-                local visibility = LocalPlayer:GetAttribute("VisibilityContext")
-                if not visibility or string.find(visibility, "^World:") then
-                    disableHover()
-                end
-            end)
+        if State.currentMode or State.isReturning or State.isJoining or gamemodeTakingOver()
+            or (Options.AutoPromotion and Options.AutoPromotion.Value) then
+            task.wait(0.25)
             continue
         end
 
-        if State.currentMode then continue end
-        if State.isReturning then continue end
-        if State.isJoining then continue end
-        if gamemodeTakingOver() then continue end
-        if Options.AutoPromotion and Options.AutoPromotion.Value then continue end
-
-        local tlVis = false
-        pcall(function()
-            local tl = getTeleportLoading()
-            tlVis = tl ~= nil and tl.Visible == true
-        end)
-        if tlVis then
-            pcall(disableHover)
+        local tl = getTeleportLoading()
+        if tl and tl.Visible then
+            disableHover()
+            task.wait(0.25)
             continue
         end
         if tick() < farmPauseUntil then
-            pcall(disableHover)
+            disableHover()
+            task.wait(0.2)
             continue
         end
 
         local targets = selectedEnemyInstances()
         if #targets > 0 then
-            pcall(function()
-                local vc = LocalPlayer:GetAttribute("VisibilityContext")
-                local wn = vc and tonumber(tostring(vc):match("World:(-?%d+)"))
-                if wn then State.lastFarmWorld = wn end
-            end)
+            local vc = LocalPlayer:GetAttribute("VisibilityContext")
+            local wn = vc and tonumber(tostring(vc):match("World:(-?%d+)"))
+            if wn then State.lastFarmWorld = wn end
             farmEnemies(targets, "Farm", "", function()
                 if isMultiplayerPaused() then return false end
                 if State.currentMode then return false end
@@ -5011,6 +5069,7 @@ task.spawn(function()  -- auto farm loop
         else
             disableHover()
         end
+        task.wait(0.05)
     end
 end)
 
@@ -5160,33 +5219,34 @@ end
 
 task.spawn(function()  -- cursed: sukuna finger collector
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(0.3) do
-        if isMultiplayerPaused() then continue end
-        if isCollectingSukuna then continue end
-
+    while true do
         local isEnabled = Options.AutoCollectSukuna and Options.AutoCollectSukuna.Value
-        if not isEnabled then continue end
+        if not isEnabled or isMultiplayerPaused() or isCollectingSukuna then
+            task.wait(0.4)
+            continue
+        end
 
         local inCursed, arena = detectCursedRush()
-        if not inCursed or not arena then continue end
+        if not inCursed or not arena then task.wait(0.4); continue end
 
         local finger = arena:FindFirstChild("SukunaFinger")
-        if not finger then continue end
+        if not finger then task.wait(0.3); continue end
 
         isCollectingSukuna = true
         pcall(function() collectSukunaFinger(arena) end)
         isCollectingSukuna = false
+        task.wait(0.3)
     end
 end)
 
 task.spawn(function()  -- cursed farm loop
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(0.05) do
-        if isMultiplayerPaused() then continue end
-        if isCollectingSukuna then continue end
-
+    while true do
         local isEnabled = Options.AutoFarmCursed and Options.AutoFarmCursed.Value
-        if not isEnabled then continue end
+        if not isEnabled or isMultiplayerPaused() or isCollectingSukuna then
+            task.wait(0.35)
+            continue
+        end
 
         local tl = getTeleportLoading()
         if tl and tl.Visible then
@@ -5197,14 +5257,12 @@ task.spawn(function()  -- cursed farm loop
         end
 
         local inCursed, arena = detectCursedRush()
-        if not inCursed or not arena then continue end
+        if not inCursed or not arena then task.wait(0.35); continue end
 
         local enemiesFolder = arena:FindFirstChild("Enemies")
         local targets = getAliveMobs(arena)
         if #targets > 0 then
-
             farmEnemies(targets, "Cursed", "", function()
-
                 local tl2 = getTeleportLoading()
                 if tl2 and tl2.Visible then return false end
                 return Options.AutoFarmCursed and Options.AutoFarmCursed.Value
@@ -5214,6 +5272,7 @@ task.spawn(function()  -- cursed farm loop
         else
             disableHover()
         end
+        task.wait(0.05)
     end
 end)
 
@@ -5463,12 +5522,14 @@ Tabs.Gacha:AddDropdown("GachaList", { Title = "Gachas", Values = GACHA_NAMES, Mu
 
 task.spawn(function()  -- gacha roll loop
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(0.04) do
-        if isMultiplayerPaused() then continue end
-        if Options.AutoGlobalQuest and Options.AutoGlobalQuest.Value then continue end
-        if Options.AutoPromotion and Options.AutoPromotion.Value then continue end
+    while true do
         local gachaEnabled = Options.AutoRollGacha and Options.AutoRollGacha.Value
-        if not gachaEnabled then continue end
+        if not gachaEnabled or isMultiplayerPaused()
+            or (Options.AutoGlobalQuest and Options.AutoGlobalQuest.Value)
+            or (Options.AutoPromotion and Options.AutoPromotion.Value) then
+            task.wait(0.35)
+            continue
+        end
 
         local selected = selectedMultiValues(Options.GachaList and Options.GachaList.Value)
         if #selected > 0 then
@@ -5480,6 +5541,7 @@ task.spawn(function()  -- gacha roll loop
                 end)
             end
         end
+        task.wait(0.04)
     end
 end)
 
@@ -5550,16 +5612,18 @@ task.spawn(function()  -- player passive: state listen
         local stateBridge = Bridges.get("PlayerPassiveResult")
         if stateBridge then
             stateBridge:Connect(function(a1, p2, p3)
-                pcall(function()
-                    if a1 ~= true or type(p3) ~= "table" then return end
-                    if p3.ActivePassive then cachedPlayerPassive = p3.ActivePassive end
-                    if p3.RolledRarity then
-                        local target = Options.PlayerPassiveRarity and Options.PlayerPassiveRarity.Value
-                        if target and p3.RolledRarity == target then
-                            playerPassiveStop = true
-                        end
+                if a1 ~= true or type(p3) ~= "table" then return end
+                if p3.ActivePassive then cachedPlayerPassive = p3.ActivePassive end
+                if not (Options.AutoRollPlayerPassive and Options.AutoRollPlayerPassive.Value) then
+                    playerPassiveStop = false
+                    return
+                end
+                if p3.RolledRarity then
+                    local target = Options.PlayerPassiveRarity and Options.PlayerPassiveRarity.Value
+                    if target and p3.RolledRarity == target then
+                        playerPassiveStop = true
                     end
-                end)
+                end
             end)
         end
     end)
@@ -5568,14 +5632,18 @@ end)
 task.spawn(function()  -- player passive roll loop
     if setthreadidentity then pcall(setthreadidentity, 8) end
     while task.wait(0.5) do
-        if Options.AutoPromotion and Options.AutoPromotion.Value then continue end
         local isEnabled = Options.AutoRollPlayerPassive and Options.AutoRollPlayerPassive.Value
+        if not isEnabled then
+            playerPassiveStop = false
+            continue
+        end
+        if Options.AutoPromotion and Options.AutoPromotion.Value then continue end
         if playerPassiveStop then
             playerPassiveStop = false
             pcall(function() Options.AutoRollPlayerPassive:SetValue(false) end)
             Fluent:Notify({ Title = "Player Passive", Content = "Reached target rarity: " .. tostring(Options.PlayerPassiveRarity and Options.PlayerPassiveRarity.Value), Duration = 5 })
+            continue
         end
-        if not isEnabled then continue end
         if not playerPassiveLib then continue end
         local target = Options.PlayerPassiveRarity and Options.PlayerPassiveRarity.Value
         if cachedPlayerPassive and cachedPlayerPassive.Rarity == target then
@@ -5655,14 +5723,7 @@ local function refreshTitanList()
     restoreDynamicDropdown("TitanPassiveTitans", TitanPassivesDrop)
 end
 applyTitanFilter = function(text)
-    text = tostring(text or ""):lower()
-    local filtered = {}
-    for _, display in ipairs(TITAN_DISPLAYS) do
-        if text == "" or string.find(string.lower(display), text, 1, true) then
-            filtered[#filtered + 1] = display
-        end
-    end
-    setDropdownValues(TitanPassivesDrop, filtered)
+    applyDropdownFilter(TITAN_DISPLAYS, TitanPassivesDrop, text)
 end
 Tabs.Gacha:AddButton({
     Title = "Refresh Titans",
@@ -5717,14 +5778,7 @@ local function refreshShadowList()
     restoreDynamicDropdown("ShadowPassiveShadows", ShadowPassivesDrop)
 end
 applyShadowFilter = function(text)
-    text = tostring(text or ""):lower()
-    local filtered = {}
-    for _, display in ipairs(SHADOW_DISPLAYS) do
-        if text == "" or string.find(string.lower(display), text, 1, true) then
-            filtered[#filtered + 1] = display
-        end
-    end
-    setDropdownValues(ShadowPassivesDrop, filtered)
+    applyDropdownFilter(SHADOW_DISPLAYS, ShadowPassivesDrop, text)
 end
 Tabs.Gacha:AddButton({
     Title = "Refresh Shadows",
@@ -5778,14 +5832,7 @@ local function refreshPrimordialList()
     restoreDynamicDropdown("PrimordialPassivePrimordials", PrimPassivesDrop)
 end
 applyPrimFilter = function(text)
-    text = tostring(text or ""):lower()
-    local filtered = {}
-    for _, display in ipairs(PRIM_DISPLAYS) do
-        if text == "" or string.find(string.lower(display), text, 1, true) then
-            filtered[#filtered + 1] = display
-        end
-    end
-    setDropdownValues(PrimPassivesDrop, filtered)
+    applyDropdownFilter(PRIM_DISPLAYS, PrimPassivesDrop, text)
 end
 Tabs.Gacha:AddButton({
     Title = "Refresh Primordials",
@@ -5812,32 +5859,48 @@ end)
 local epLastFire = {}
 task.spawn(function()  -- extra passives: roll loop
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(0.2) do
-        if isMultiplayerPaused() then continue end
-        if Options.AutoPromotion and Options.AutoPromotion.Value then continue end
+    while true do
+        local grimOn = Options.AutoRollGrimoirePassive and Options.AutoRollGrimoirePassive.Value
+        local titanOn = Options.AutoRollTitanPassive and Options.AutoRollTitanPassive.Value
+        local shadowOn = Options.AutoRollShadowPassive and Options.AutoRollShadowPassive.Value
+        local primOn = Options.AutoRollPrimordialPassive and Options.AutoRollPrimordialPassive.Value
 
-        if grimPassiveStop then
+        if not grimOn then grimPassiveStop = false end
+        if not titanOn then titanPassiveStop = false end
+        if not shadowOn then shadowPassiveStop = false end
+        if not primOn then primPassiveStop = false end
+
+        if not (grimOn or titanOn or shadowOn or primOn) then
+            task.wait(0.5)
+            continue
+        end
+        if isMultiplayerPaused() or (Options.AutoPromotion and Options.AutoPromotion.Value) then
+            task.wait(0.4)
+            continue
+        end
+
+        if grimOn and grimPassiveStop then
             grimPassiveStop = false
             pcall(function() GrimoirePassiveToggle:SetValue(false) end)
             Fluent:Notify({ Title = "Grimoire Passive", Content = "Selected slots reached target rarity!", Duration = 5 })
         end
-        if titanPassiveStop then
+        if titanOn and titanPassiveStop then
             titanPassiveStop = false
             pcall(function() TitanPassiveToggle:SetValue(false) end)
             Fluent:Notify({ Title = "Titan Passive", Content = "Selected titans reached target rarity!", Duration = 5 })
         end
-        if shadowPassiveStop then
+        if shadowOn and shadowPassiveStop then
             shadowPassiveStop = false
             pcall(function() ShadowPassiveToggle:SetValue(false) end)
             Fluent:Notify({ Title = "Shadow Passive", Content = "Selected shadows reached target rarity!", Duration = 5 })
         end
-        if primPassiveStop then
+        if primOn and primPassiveStop then
             primPassiveStop = false
             pcall(function() PrimordialPassiveToggle:SetValue(false) end)
             Fluent:Notify({ Title = "Primordial Passive", Content = "Selected primordials reached target rarity!", Duration = 5 })
         end
 
-        if not (epEnsure() and epData and epData.Ready and epData.Data) then continue end
+        if not (epEnsure() and epData and epData.Ready and epData.Data) then task.wait(0.3); continue end
         local d = epData.Data
 
         -- 1. Grimoire Passive
@@ -5995,6 +6058,7 @@ task.spawn(function()  -- extra passives: roll loop
                 UiBus.set(PrimordialPassiveStatus, "Status: Out of PrimordialPassiveToken")
             end
         end
+        task.wait(0.2)
     end
 end)
 end
@@ -6049,18 +6113,7 @@ local function exchangeItemCount(itemId)
 end
 
 local function exchangeFormatNumber(v)
-    v = tonumber(v) or 0
-    local formatted = nil
-    pcall(function()
-        local fu = exchangeLib and exchangeLib.getUtil and exchangeLib.getUtil("FormatUtil")
-        if fu and fu.Number then formatted = fu.Number(v, 1) end
-    end)
-    if formatted ~= nil then return tostring(formatted) end
-    local abs = math.abs(v)
-    if abs >= 1e9 then return string.format("%.1fB", v / 1e9)
-    elseif abs >= 1e6 then return string.format("%.1fM", v / 1e6)
-    elseif abs >= 1e3 then return string.format("%.1fK", v / 1e3) end
-    return tostring(v)
+    return formatShortNumber(v, 1, exchangeLib)
 end
 
 function refreshExchangeLists()
@@ -6155,15 +6208,21 @@ end)
 
 task.spawn(function()  -- exchange: token loop
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(0.1) do
-        if isMultiplayerPaused() then continue end
-        if Options.AutoPromotion and Options.AutoPromotion.Value then continue end
-        if questSystemsActive() then continue end
-        if State.currentMode then continue end
-        if not (Options.AutoExchange and Options.AutoExchange.Value) then continue end
-        if not exchangeEnsureLibrary() then continue end
-        if not (exchangeData and exchangeData.Ready) then continue end
-        if tick() - exchangeLast < 0.1 then continue end
+    while true do
+        if not (Options.AutoExchange and Options.AutoExchange.Value) then
+            task.wait(0.5)
+            continue
+        end
+        if isMultiplayerPaused() or (Options.AutoPromotion and Options.AutoPromotion.Value)
+            or questSystemsActive() or State.currentMode then
+            task.wait(0.4)
+            continue
+        end
+        if not exchangeEnsureLibrary() or not (exchangeData and exchangeData.Ready) then
+            task.wait(0.3)
+            continue
+        end
+        if tick() - exchangeLast < 0.1 then task.wait(0.1); continue end
         exchangeLast = tick()
 
         local selected = selectedMultiValues(Options.ExchangeSelect and Options.ExchangeSelect.Value)
@@ -6195,34 +6254,43 @@ task.spawn(function()  -- exchange: token loop
         elseif #selected == 0 then
             UiBus.set(ExchangeStatus, "Status: No tokens selected")
         end
+        task.wait(0.1)
     end
 end)
 
 task.spawn(function()  -- exchange: token convert loop (ExchangeToken -> token)
     if setthreadidentity then pcall(setthreadidentity, 8) end
     local lastConvertBalance = 0
-    while task.wait(0.1) do
-        if isMultiplayerPaused() then continue end
-        if Options.AutoPromotion and Options.AutoPromotion.Value then continue end
-        if questSystemsActive() then continue end
-        if State.currentMode then continue end
-        if not (Options.AutoConvertTokens and Options.AutoConvertTokens.Value) then continue end
-        if not exchangeEnsureLibrary() then continue end
-        if not (exchangeData and exchangeData.Ready) then continue end
-        if tick() - exchangeLast < 0.1 then continue end
+    while true do
+        if not (Options.AutoConvertTokens and Options.AutoConvertTokens.Value) then
+            task.wait(0.5)
+            continue
+        end
+        if isMultiplayerPaused() or (Options.AutoPromotion and Options.AutoPromotion.Value)
+            or questSystemsActive() or State.currentMode then
+            task.wait(0.4)
+            continue
+        end
+        if not exchangeEnsureLibrary() or not (exchangeData and exchangeData.Ready) then
+            task.wait(0.3)
+            continue
+        end
+        if tick() - exchangeLast < 0.1 then task.wait(0.1); continue end
         exchangeLast = tick()
 
         local selected = selectedMultiValues(Options.ExchangeTokenSelect and Options.ExchangeTokenSelect.Value)
         if #selected == 0 then
             UiBus.set(ConvertStatus, "Status: No tokens selected")
+            task.wait(0.4)
             continue
         end
         local ec = exchangeLib.getConfig("ExchangeConfig")
         local balance = exchangeItemCount("ExchangeToken")
-        if balance == lastConvertBalance then continue end
+        if balance == lastConvertBalance then task.wait(0.3); continue end
         local share = math.floor(balance / #selected)
         if share < 1 then
             UiBus.set(ConvertStatus, "Status: Not enough ExchangeToken to split between " .. tostring(#selected) .. " tokens")
+            task.wait(0.4)
             continue
         end
         local fired = false
@@ -6245,22 +6313,24 @@ task.spawn(function()  -- exchange: token convert loop (ExchangeToken -> token)
             lastConvertBalance = balance
             UiBus.set(ConvertStatus, "Status: Converting to " .. tostring(#selected) .. " selected tokens...")
         end
+        task.wait(0.1)
     end
 end)
 
 task.spawn(function()  -- exchange: pet craft loop
     if setthreadidentity then pcall(setthreadidentity, 8) end
     local craftLastFire = 0
+    local craftLastCheck = 0
     while task.wait(1) do
+        if not (Options.AutoCraftPets and Options.AutoCraftPets.Value) then continue end
         if isMultiplayerPaused() then continue end
         if Options.AutoPromotion and Options.AutoPromotion.Value then continue end
         if questSystemsActive() then continue end
         if State.currentMode then continue end
-        if not (Options.AutoCraftPets and Options.AutoCraftPets.Value) then continue end
         if not exchangeEnsureLibrary() then continue end
         if not (exchangeData and exchangeData.Ready) then continue end
-        if tick() - exchangeLast < 1 then continue end
-        exchangeLast = tick()
+        if tick() - craftLastCheck < 1 then continue end
+        craftLastCheck = tick()
 
         local pets = {}
         pcall(function()
@@ -6533,7 +6603,7 @@ local function questKill(targetId, worldNum, isWorldBoss)
         return false
     end
     local best, bestDist = nil, math.huge
-    local root = getRootPart()
+    local root = tryGetRootPart()
     for _, enemy in ipairs(folder:GetChildren()) do
         if isEnemyAlive(enemy) and matchesEnemy(enemy, targetId) then
             local cf = getObjectCFrame(enemy)
@@ -7061,13 +7131,17 @@ local gqWaveOwnedAuto = nil
 local gqWaveOwnedLeave = nil
 
 gqSyncWaveToggles = function()
+    local gqOn = (Options.AutoGlobalQuest and Options.AutoGlobalQuest.Value)
+        and not (Options.AutoQuest and Options.AutoQuest.Value)
+        and not (Options.AutoSideQuest and Options.AutoSideQuest.Value)
+        and not isMultiplayerPaused()
+    if not gqOn and not gqWaveOwnedAuto and not gqWaveOwnedLeave then
+        return
+    end
     local activeMode = nil
     local activeQ = nil
     local withLeave = false
-    if Options.AutoGlobalQuest and Options.AutoGlobalQuest.Value
-        and not (Options.AutoQuest and Options.AutoQuest.Value)
-        and not (Options.AutoSideQuest and Options.AutoSideQuest.Value)
-        and not isMultiplayerPaused() then
+    if gqOn then
         local st = gqState()
         if st and st.Quests then
             local sel = selectedMultiValues(Options.GlobalQuestSelect and Options.GlobalQuestSelect.Value)
@@ -7355,13 +7429,16 @@ end)
 
 task.spawn(function()  -- global quest: gacha roll
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(0.4) do
-        if isMultiplayerPaused() then continue end
-        if not (Options.AutoGlobalQuest and Options.AutoGlobalQuest.Value) then continue end
-        if Options.AutoQuest and Options.AutoQuest.Value then continue end
-        if Options.AutoSideQuest and Options.AutoSideQuest.Value then continue end
+    while true do
+        if not (Options.AutoGlobalQuest and Options.AutoGlobalQuest.Value)
+            or isMultiplayerPaused()
+            or (Options.AutoQuest and Options.AutoQuest.Value)
+            or (Options.AutoSideQuest and Options.AutoSideQuest.Value) then
+            task.wait(0.8)
+            continue
+        end
         local st = gqState()
-        if not st or not st.Quests then continue end
+        if not st or not st.Quests then task.wait(0.4); continue end
         local wstr = nil
         local selected = selectedMultiValues(Options.GlobalQuestSelect and Options.GlobalQuestSelect.Value)
         if #selected > 0 then
@@ -7404,6 +7481,7 @@ task.spawn(function()  -- global quest: gacha roll
                 gqRoll(wstr)
             end
         end
+        task.wait(0.4)
     end
 end)
 
@@ -7623,14 +7701,7 @@ local GachaPetsDrop = Tabs.Pets:AddDropdown("PetPassivePets", { Title = "Pets", 
 Tabs.Pets:AddDropdown("PetPassiveRarity", { Title = "Target Rarity", Values = PET_RARITIES, Multi = false, Default = "Legendary" })
 
 applyPetFilter = function(text)
-    text = tostring(text or ""):lower()
-    local filtered = {}
-    for _, display in ipairs(PET_DISPLAYS) do
-        if text == "" or string.find(string.lower(display), text, 1, true) then
-            table.insert(filtered, display)
-        end
-    end
-    setDropdownValues(GachaPetsDrop, filtered)
+    applyDropdownFilter(PET_DISPLAYS, GachaPetsDrop, text)
 end
 
 Tabs.Pets:AddButton({
@@ -7663,6 +7734,10 @@ task.spawn(function()  -- pet passive: state listen
         stateBridge:Connect(function(data)
             if type(data) ~= "table" or type(data.PetPassives) ~= "table" then return end
             cachedPetPassives = data.PetPassives
+            if not (Options.AutoRollPetPassive and Options.AutoRollPetPassive.Value) then
+                petStopPending = false
+                return
+            end
             local target = Options.PetPassiveRarity and Options.PetPassiveRarity.Value
             if not target then return end
             local selectedDisplays = selectedMultiValues(Options.PetPassivePets and Options.PetPassivePets.Value)
@@ -7684,19 +7759,28 @@ end)
 
 task.spawn(function()  -- pet passive roll loop
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(0.1) do
-        if Options.AutoPromotion and Options.AutoPromotion.Value then continue end
+    while true do
         local isEnabled = Options.AutoRollPetPassive and Options.AutoRollPetPassive.Value
+        if not isEnabled then
+            petStopPending = false
+            task.wait(0.4)
+            continue
+        end
+        if Options.AutoPromotion and Options.AutoPromotion.Value then
+            task.wait(0.4)
+            continue
+        end
         if petStopPending then
             petStopPending = false
             pcall(function() PetPassiveToggle:SetValue(false) end)
             Fluent:Notify({ Title = "Pet Passive", Content = "All selected pets reached target rarity: " .. tostring(Options.PetPassiveRarity and Options.PetPassiveRarity.Value), Duration = 5 })
+            task.wait(0.4)
+            continue
         end
-        if not isEnabled then continue end
-        if not petRollLibrary then continue end
+        if not petRollLibrary then task.wait(0.4); continue end
 
         local selectedDisplays = selectedMultiValues(Options.PetPassivePets and Options.PetPassivePets.Value)
-        if #selectedDisplays == 0 then continue end
+        if #selectedDisplays == 0 then task.wait(0.4); continue end
 
         local target = Options.PetPassiveRarity and Options.PetPassiveRarity.Value
         local candidates = {}
@@ -7707,15 +7791,16 @@ task.spawn(function()  -- pet passive roll loop
             local hasTarget = passive and type(passive) == "table" and passive.Rarity == target
             if not hasTarget then table.insert(candidates, entry) end
         end
-        if #candidates == 0 then continue end
+        if #candidates == 0 then task.wait(0.3); continue end
         local entry = candidates[math.random(1, #candidates)]
 
         local rollBridge = Bridges.get("PetPassiveRollRequest")
-        if not rollBridge then continue end
+        if not rollBridge then task.wait(0.3); continue end
 
         pcall(function()
             rollBridge:Fire({ SystemKey = entry.systemKey, PetUniqueId = entry.id })
         end)
+        task.wait(0.1)
     end
 end)
 
@@ -7761,19 +7846,24 @@ end)
 
 task.spawn(function()  -- sword roll loop
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(0.2) do
-        if isMultiplayerPaused() then continue end
-        if Options.AutoPromotion and Options.AutoPromotion.Value then continue end
-        if not (Options.AutoRollSwords and Options.AutoRollSwords.Value) then continue end
-        local selected = selectedMultiValues(Options.SwordWorlds and Options.SwordWorlds.Value)
-        if #selected == 0 then continue end
-        local key = SWORD_WORLD_TO_KEY[selected[math.random(1, #selected)]]
-        if key then
-            pcall(function()
-                local b = Bridges.get("SwordRoll")
-                if b then b:Fire(key) end
-            end)
+    while true do
+        if not (Options.AutoRollSwords and Options.AutoRollSwords.Value)
+            or isMultiplayerPaused()
+            or (Options.AutoPromotion and Options.AutoPromotion.Value) then
+            task.wait(0.5)
+            continue
         end
+        local selected = selectedMultiValues(Options.SwordWorlds and Options.SwordWorlds.Value)
+        if #selected > 0 then
+            local key = SWORD_WORLD_TO_KEY[selected[math.random(1, #selected)]]
+            if key then
+                pcall(function()
+                    local b = Bridges.get("SwordRoll")
+                    if b then b:Fire(key) end
+                end)
+            end
+        end
+        task.wait(0.2)
     end
 end)
 
@@ -7859,14 +7949,7 @@ local function refreshSwordList()
 end
 
 applySwordFilter = function(text)
-    text = tostring(text or ""):lower()
-    local filtered = {}
-    for _, display in ipairs(SWORD_DISPLAYS) do
-        if text == "" or string.find(string.lower(display), text, 1, true) then
-            table.insert(filtered, display)
-        end
-    end
-    setDropdownValues(SwordPassivesDrop, filtered)
+    applyDropdownFilter(SWORD_DISPLAYS, SwordPassivesDrop, text)
 end
 
 Tabs.Swords:AddButton({
@@ -7896,6 +7979,10 @@ task.spawn(function()  -- sword passive: setup + state
             stateBridge:Connect(function(data)
                 if type(data) ~= "table" or type(data.SwordPassives) ~= "table" then return end
                 cachedSwordPassives = data.SwordPassives
+                if not (Options.AutoRollSwordPassive and Options.AutoRollSwordPassive.Value) then
+                    swordStopPending = false
+                    return
+                end
                 local target = Options.SwordPassiveRarity and Options.SwordPassiveRarity.Value
                 if not target then return end
                 local selectedDisplays = selectedMultiValues(Options.SwordPassiveSwords and Options.SwordPassiveSwords.Value)
@@ -7916,19 +8003,28 @@ end)
 
 task.spawn(function()  -- sword passive roll loop
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(0.1) do
-        if Options.AutoPromotion and Options.AutoPromotion.Value then continue end
+    while true do
         local isEnabled = Options.AutoRollSwordPassive and Options.AutoRollSwordPassive.Value
+        if not isEnabled then
+            swordStopPending = false
+            task.wait(0.4)
+            continue
+        end
+        if Options.AutoPromotion and Options.AutoPromotion.Value then
+            task.wait(0.4)
+            continue
+        end
         if swordStopPending then
             swordStopPending = false
             pcall(function() SwordPassiveToggle:SetValue(false) end)
             Fluent:Notify({ Title = "Sword Passive", Content = "All selected swords reached target rarity: " .. tostring(Options.SwordPassiveRarity and Options.SwordPassiveRarity.Value), Duration = 5 })
+            task.wait(0.4)
+            continue
         end
-        if not isEnabled then continue end
-        if not swordRollLibrary then continue end
+        if not swordRollLibrary then task.wait(0.4); continue end
 
         local selectedDisplays = selectedMultiValues(Options.SwordPassiveSwords and Options.SwordPassiveSwords.Value)
-        if #selectedDisplays == 0 then continue end
+        if #selectedDisplays == 0 then task.wait(0.4); continue end
 
         local target = Options.SwordPassiveRarity and Options.SwordPassiveRarity.Value
         local candidates = {}
@@ -7939,11 +8035,11 @@ task.spawn(function()  -- sword passive roll loop
             local hasTarget = passive and type(passive) == "table" and passive.Rarity == target
             if not hasTarget then table.insert(candidates, entry) end
         end
-        if #candidates == 0 then continue end
+        if #candidates == 0 then task.wait(0.3); continue end
         local entry = candidates[math.random(1, #candidates)]
 
         local rollBridge = Bridges.get("SwordPassiveRollRequest")
-        if not rollBridge then continue end
+        if not rollBridge then task.wait(0.3); continue end
 
         pcall(function()
             rollBridge:Fire({
@@ -7954,6 +8050,7 @@ task.spawn(function()  -- sword passive roll loop
                 Index = entry.index,
             })
         end)
+        task.wait(0.1)
     end
 end)
 end
@@ -8224,12 +8321,15 @@ task.spawn(function()  -- systems: completion tracker
         for _, el in ipairs(systemButtons) do
             if not el.btn then continue end
             local done = systemCompleted(el.world, el.sysType, el.sysKey)
-            pcall(function()
-                el.btn:SetTitle(el.title .. (done and "  [Completed]" or ""))
-                if el.btn.Frame then
-                    el.btn.Frame.BackgroundColor3 = done and Color3.fromRGB(30, 110, 50) or (el.baseColor or Color3.fromRGB(45, 45, 45))
-                end
-            end)
+            if done ~= el.lastDone then
+                el.lastDone = done
+                pcall(function()
+                    el.btn:SetTitle(el.title .. (done and "  [Completed]" or ""))
+                    if el.btn.Frame then
+                        el.btn.Frame.BackgroundColor3 = done and Color3.fromRGB(30, 110, 50) or (el.baseColor or Color3.fromRGB(45, 45, 45))
+                    end
+                end)
+            end
         end
     end
 end)
@@ -8602,12 +8702,16 @@ end
 
 task.spawn(function()  -- upgrades: auto level loop
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(0.5) do
-        if #upgradeEls == 0 then continue end
-        if isMultiplayerPaused() then continue end
+    while true do
+        if #upgradeEls == 0 or isMultiplayerPaused() then task.wait(1); continue end
+        local anyUpgradeOn = false
+        for _, el in ipairs(upgradeEls) do
+            if el.toggle and el.toggle.Value then anyUpgradeOn = true; break end
+        end
+        if not anyUpgradeOn then task.wait(1.5); continue end
         refreshLiveBalance()
         requestUpgrades2Data()
-        if not liveBalanceOk then continue end
+        if not liveBalanceOk then task.wait(0.5); continue end
         for _, el in ipairs(upgradeEls) do
             local tg = el.toggle
             if not (tg and tg.Value) then continue end
@@ -8684,14 +8788,19 @@ task.spawn(function()  -- upgrades: auto level loop
                 upgBlockedUntil[instKey] = now + 30
             end
         end
+        task.wait(0.5)
     end
 end)
 
 task.spawn(function()  -- shop: auto buy
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(1) do
-        if #shopEls == 0 then continue end
-        if isMultiplayerPaused() then continue end
+    while true do
+        if #shopEls == 0 or isMultiplayerPaused() then task.wait(1); continue end
+        local anyShopOn = false
+        for _, el in ipairs(shopEls) do
+            if el.toggle and el.toggle.Value then anyShopOn = true; break end
+        end
+        if not anyShopOn then task.wait(1.5); continue end
         refreshLiveBalance()
         for _, el in ipairs(shopEls) do
             local tg = el.toggle
@@ -8733,6 +8842,7 @@ task.spawn(function()  -- shop: auto buy
                 break
             end
         end
+        task.wait(1)
     end
 end)
 
@@ -8840,7 +8950,7 @@ local function promoKillMobs(targets, worldNum)
         addTargets(t.id)
     end
     local best, bestDist = nil, math.huge
-    local root = getRootPart()
+    local root = tryGetRootPart()
     for _, target in ipairs(allTargets) do
         for _, enemy in ipairs(folder:GetChildren()) do
             if isEnemyAlive(enemy) and matchesEnemy(enemy, target) then
@@ -8960,10 +9070,6 @@ local function promoModeKey(gamemodeName)
     return PROMO_MODE_LOOKUP[norm]
 end
 
-local function promoLeaveModeDirect()
-    return leaveModeDirect()
-end
-
 local function promoJoinGamemode(gamemodeName)
     if State.currentMode then return false end
     local key = promoModeKey(gamemodeName)
@@ -8984,7 +9090,7 @@ local function promoJoinGamemode(gamemodeName)
     else
         task.wait(1.5)
     end
-    promoLeaveModeDirect()
+    leaveModeDirect()
     waitForTeleportComplete()
     task.wait(0.5)
     return entered
@@ -9093,13 +9199,6 @@ local function promoAcceptSideQuest(qId)
     pcall(function()
         local bridge = Bridges.get("SideQuestAcceptRequest")
         if bridge then bridge:Fire(qId) end
-    end)
-end
-
-local function promoCollectQuest()
-    pcall(function()
-        local bridge = Bridges.get("QuestCollect")
-        if bridge then bridge:Fire() end
     end)
 end
 
@@ -9335,27 +9434,7 @@ local function promoRelicMission(m)
     if mm.Ascension and asc >= tonumber(mm.Ascension) then
         return
     end
-    local needAscend = false
-    pcall(function()
-        local rc = promoLibrary.getConfig("Relics")
-        local list = rc and rc.Ascensions
-        if type(list) == "table" and #list > 0 then
-            for idx, a in ipairs(list) do
-                local reqLvl = tonumber(type(a) == "table" and a.Level or a) or math.huge
-                if level >= reqLvl and asc < idx then
-                    needAscend = true
-                    break
-                end
-            end
-        else
-            for idx, reqLvl in ipairs({ 25, 50, 75, 100, 150, 200 }) do
-                if level >= reqLvl and asc < idx then
-                    needAscend = true
-                    break
-                end
-            end
-        end
-    end)
+    local needAscend = needsRelicAscension(promoLibrary, level, asc)
     if needAscend then
         pcall(function()
             local b = Bridges.get("RelicAscendRequest")
@@ -9376,18 +9455,21 @@ end
 
 local function promoSyncRelicToggles()
     local active = false
-    pcall(function()
-        local st = promoGetState()
-        if st then
-            for _, m in ipairs(st.Missions or {}) do
-                if m.Type == "RelicLevel" or m.Type == "RelicAscension" then
-                    active = not m.Complete and (Options.PromoAutoRelic and Options.PromoAutoRelic.Value)
-                    break
+    if Options.AutoPromotion and Options.AutoPromotion.Value
+        and Options.PromoAutoRelic and Options.PromoAutoRelic.Value then
+        pcall(function()
+            local st = promoGetState()
+            if st then
+                for _, m in ipairs(st.Missions or {}) do
+                    if m.Type == "RelicLevel" or m.Type == "RelicAscension" then
+                        active = not m.Complete
+                        break
+                    end
                 end
             end
-        end
-    end)
-    if not active then
+        end)
+    end
+    if not active and next(promoRelicOwnedAuto) ~= nil then
         for relicId in pairs(promoRelicOwnedAuto) do
             promoRelicOwnedAuto[relicId] = nil
             pcall(function()
@@ -9855,7 +9937,7 @@ local function promoProcessMission(mission)
                     local current = tonumber(mission.Current) or 0
                     local required = tonumber(mission.Required) or 0
                     if required > 0 and current >= required then
-                        promoLeaveModeDirect()
+                        leaveModeDirect()
                         waitForTeleportComplete()
                         return true
                     end
@@ -9867,18 +9949,23 @@ local function promoProcessMission(mission)
                         promoWaveCheck[stateKey] = { wave = wave, at = tick() }
                     elseif tick() - wc.at > ((stateKey == "Tower" or stateKey == "ShadowTower") and 35 or 20) then
                         promoWaveCheck[stateKey] = nil
-                        promoLeaveModeDirect()
+                        leaveModeDirect()
                         waitForTeleportComplete()
                         return true
                     end
-                    local folder = State.enemiesFolder
-                    if folder then
-                        local targets = waitForWaveSpawn(folder, 5)
-                        if #targets > 0 then
-                            farmEnemies(targets, stateKey, "", function()
-                                return Options.AutoPromotion and Options.AutoPromotion.Value
-                                    and Options.PromoAutoGamemode and Options.PromoAutoGamemode.Value
-                            end, folder)
+                    local isTowerState = stateKey == "Tower" or stateKey == "ShadowTower" or modeKind(stateKey) == "Tower"
+                    if isTowerState then
+                        pcall(disableHover)
+                    else
+                        local folder = State.enemiesFolder
+                        if folder then
+                            local targets = waitForWaveSpawn(folder, 5)
+                            if #targets > 0 then
+                                farmEnemies(targets, stateKey, "", function()
+                                    return Options.AutoPromotion and Options.AutoPromotion.Value
+                                        and Options.PromoAutoGamemode and Options.PromoAutoGamemode.Value
+                                end, folder)
+                            end
                         end
                     end
                 end
@@ -10015,9 +10102,14 @@ task.spawn(function()  -- PROMO WORKER: main loop
     while task.wait(1.5) do
         if isMultiplayerPaused() then continue end
         State.gachaFarmActive = false
+        if not (Options.AutoPromotion and Options.AutoPromotion.Value) then
+            State.promoModePlaying = false
+            State.promoPriorityMode = nil
+            promoSyncRelicToggles()
+            continue
+        end
         promoSyncGamemodeToggles()
         promoSyncRelicToggles()
-        if not (Options.AutoPromotion and Options.AutoPromotion.Value) then continue end
         if questPauseNotify() then
             PromoStatusBus.text = "Status: Paused - quest systems active"
             continue
@@ -10034,7 +10126,7 @@ task.spawn(function()  -- PROMO WORKER: main loop
                 end
             end)
             if timingWins then
-                promoLeaveModeDirect()
+                leaveModeDirect()
                 waitForTeleportComplete()
                 task.wait(0.5)
                 continue
@@ -10305,28 +10397,33 @@ end)
 
 task.spawn(function()  -- promo: egg + gacha parallel
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(0.1) do
-        if isMultiplayerPaused() then continue end
-        if not (Options.AutoPromotion and Options.AutoPromotion.Value) then continue end
-        if questPauseNotify() then continue end
-        if not promoEnsureLibrary() then continue end
-        if not promoPlayerData.Ready then continue end
+    while true do
+        if not (Options.AutoPromotion and Options.AutoPromotion.Value) or isMultiplayerPaused() then
+            task.wait(0.6)
+            continue
+        end
+        if questPauseNotify() or not promoEnsureLibrary() or not promoPlayerData.Ready then
+            task.wait(0.3)
+            continue
+        end
         pcall(function() promoCraftEnsureKeep(currentWorldNum()) end)
-        if State.gachaFarmActive then continue end
+        if State.gachaFarmActive then task.wait(0.3); continue end
         local state = promoState
-        if not state then continue end
-        for _, m in ipairs(state.Missions or {}) do
-            if m.Complete then continue end
-            local mType = m.Type
-            if mType == "PetSummon" then
-                if promoIsMissionEnabled(m) and not State.indexFarmWorld then pcall(promoOpenEgg) end
-            elseif mType == "GachaRoll" then
-                if promoIsMissionEnabled(m) then
-                    local worldKey = (m.Mission and m.Mission.Gacha) or "World1"
-                    pcall(function() promoRollGacha(worldKey) end)
+        if state then
+            for _, m in ipairs(state.Missions or {}) do
+                if m.Complete then continue end
+                local mType = m.Type
+                if mType == "PetSummon" then
+                    if promoIsMissionEnabled(m) and not State.indexFarmWorld then pcall(promoOpenEgg) end
+                elseif mType == "GachaRoll" then
+                    if promoIsMissionEnabled(m) then
+                        local worldKey = (m.Mission and m.Mission.Gacha) or "World1"
+                        pcall(function() promoRollGacha(worldKey) end)
+                    end
                 end
             end
         end
+        task.wait(0.1)
     end
 end)
 
@@ -10495,10 +10592,12 @@ end
 
 task.spawn(function()  -- world farm (defeat quest)
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(0.1) do
-        if not promoEnsureLibrary() then continue end
+    local wfPopulated = false
+    while true do
+        if not promoEnsureLibrary() then task.wait(0.5); continue end
         local vals = buildWorldValues("farm")
         if vals then
+            wfPopulated = true
             pcall(function()
                 local sig = table.concat(vals, "\n")
                 if sig ~= genv._promoWFValsSig then
@@ -10522,27 +10621,24 @@ task.spawn(function()  -- world farm (defeat quest)
         if v and v ~= "Loading..." and v ~= genv._promoWFSave then
             wfSave(v)
         end
-        if isMultiplayerPaused() then continue end
-        if State.currentMode or State.isJoining or State.isReturning then continue end
-        if not (Options.AutoPromotion and Options.AutoPromotion.Value) then continue end
-        if not (Options.WorldFarmEnabled and Options.WorldFarmEnabled.Value) then continue end
+        if not (Options.AutoPromotion and Options.AutoPromotion.Value)
+            or not (Options.WorldFarmEnabled and Options.WorldFarmEnabled.Value) then
+            task.wait(wfPopulated and 0.6 or 0.25)
+            continue
+        end
+        if isMultiplayerPaused() or State.currentMode or State.isJoining or State.isReturning then
+            task.wait(0.3)
+            continue
+        end
         local wfTopType = promoTopSequentialType()
-        if not (wfTopType == "PlayerLevel" or wfTopType == "Defeat") then
-            continue
-        end
-        if questPauseNotify() then
-            continue
-        end
-        if gamemodeTakingOver() then
-            continue
-        end
-        if not promoGetState() then
-            continue
-        end
-        if not promoHasFarmMission() then
+        if not (wfTopType == "PlayerLevel" or wfTopType == "Defeat")
+            or questPauseNotify() or gamemodeTakingOver()
+            or not promoGetState() or not promoHasFarmMission() then
+            task.wait(0.3)
             continue
         end
         pcall(promoWorldFarm)
+        task.wait(0.1)
     end
 end)
 
@@ -10863,6 +10959,16 @@ local function wkPetModelMap()
     return map
 end
 
+local function wkExtractModelIcon(model)
+    if not model then return nil end
+    local mesh = model:FindFirstChildWhichIsA("MeshPart", true)
+    if mesh then
+        if mesh.TextureID and mesh.TextureID ~= "" then return mesh.TextureID end
+        if mesh.MeshId and mesh.MeshId ~= "" then return mesh.MeshId end
+    end
+    return nil
+end
+
 local wkPetIconCache = {}
 local function wkPetIcon(pid)
     if wkPetIconCache[pid] then return wkPetIconCache[pid] end
@@ -10872,40 +10978,17 @@ local function wkPetIcon(pid)
         if not modelName then return end
         local assets = ReplicatedStorage:FindFirstChild("Assets")
         local model = assets and assets:FindFirstChild("Pets") and assets.Pets:FindFirstChild(modelName)
-        if model then
-            local mesh = model:FindFirstChildWhichIsA("MeshPart", true)
-            if mesh and mesh.TextureID and mesh.TextureID ~= "" then
-                icon = mesh.TextureID
-            elseif mesh and mesh.MeshId and mesh.MeshId ~= "" then
-                icon = mesh.MeshId
-            end
-        end
+        icon = wkExtractModelIcon(model)
         if not icon then
             local chars = assets and assets:FindFirstChild("Characters")
-            local cmodel = chars and chars:FindFirstChild(modelName)
-            if cmodel then
-                local mesh = cmodel:FindFirstChildWhichIsA("MeshPart", true)
-                if mesh and mesh.TextureID and mesh.TextureID ~= "" then
-                    icon = mesh.TextureID
-                elseif mesh and mesh.MeshId and mesh.MeshId ~= "" then
-                    icon = mesh.MeshId
-                end
-            end
+            icon = wkExtractModelIcon(chars and chars:FindFirstChild(modelName))
         end
     end)
     if not icon then
         pcall(function()
             local petsRoot = workspace:FindFirstChild("Pets")
             local folder = petsRoot and petsRoot:FindFirstChild(tostring(LocalPlayer.UserId))
-            local model = folder and folder:FindFirstChild(tostring(pid))
-            if model then
-                local mesh = model:FindFirstChildWhichIsA("MeshPart", true)
-                if mesh and mesh.TextureID and mesh.TextureID ~= "" then
-                    icon = mesh.TextureID
-                elseif mesh and mesh.MeshId and mesh.MeshId ~= "" then
-                    icon = mesh.MeshId
-                end
-            end
+            icon = wkExtractModelIcon(folder and folder:FindFirstChild(tostring(pid)))
         end)
     end
     wkPetIconCache[pid] = icon
@@ -10953,15 +11036,7 @@ local function wkSwordIcon(modelName, swordKey, rarity)
     local icon = nil
     pcall(function()
         local weapons = ReplicatedStorage:FindFirstChild("Assets") and ReplicatedStorage.Assets:FindFirstChild("Weapons")
-        local model = weapons and weapons:FindFirstChild(modelName)
-        if model then
-            local mesh = model:FindFirstChildWhichIsA("MeshPart", true)
-            if mesh and mesh.TextureID and mesh.TextureID ~= "" then
-                icon = mesh.TextureID
-            elseif mesh and mesh.MeshId and mesh.MeshId ~= "" then
-                icon = mesh.MeshId
-            end
-        end
+        icon = wkExtractModelIcon(weapons and weapons:FindFirstChild(modelName))
     end)
     wkSwordIconCache[modelName] = icon
     return icon
@@ -10976,15 +11051,7 @@ local function wkTitanIcon(modelName, rarity)
     local icon = nil
     pcall(function()
         local tits = ReplicatedStorage:FindFirstChild("Assets") and ReplicatedStorage.Assets:FindFirstChild("Titans")
-        local model = tits and tits:FindFirstChild(modelName)
-        if model then
-            local mesh = model:FindFirstChildWhichIsA("MeshPart", true)
-            if mesh and mesh.TextureID and mesh.TextureID ~= "" then
-                icon = mesh.TextureID
-            elseif mesh and mesh.MeshId and mesh.MeshId ~= "" then
-                icon = mesh.MeshId
-            end
-        end
+        icon = wkExtractModelIcon(tits and tits:FindFirstChild(modelName))
     end)
     if not icon then
         icon = "rbxassetid://138949491596268"
@@ -11094,10 +11161,38 @@ local function wkResolveUrl(u)
     if u:match("^https?://") and not u:match("roblox%.com/asset") then return u end
     return nil
 end
-local function wkSend(cat, embed)
-    if not (Options.WebhookEnabled and Options.WebhookEnabled.Value) then return end
+local function wkIsEnabled(cat)
+    if not (Options.WebhookEnabled and Options.WebhookEnabled.Value) then return false end
     local tg = Options["WK_" .. cat]
-    if tg and tg.Value == false then return end
+    if tg and tg.Value == false then return false end
+    return true
+end
+
+local function wkBuildRaritySet(optKey)
+    local filter = selectedMultiValues(Options[optKey] and Options[optKey].Value)
+    if #filter == 0 then return nil end
+    local set = {}
+    for _, r in ipairs(filter) do set[r] = true end
+    return set
+end
+
+local function wkExtractRolls(p3)
+    local items = {}
+    if type(p3.Rolls) == "table" then
+        for _, r in ipairs(p3.Rolls) do
+            if type(r) == "table" then
+                table.insert(items, { rarity = r.RolledRarity or p3.RolledRarity or "Common", item = r.RolledItem })
+            end
+        end
+    end
+    if #items == 0 then
+        table.insert(items, { rarity = p3.RolledRarity or "Common", item = nil })
+    end
+    return items
+end
+
+local function wkSend(cat, embed)
+    if not wkIsEnabled(cat) then return end
     local url = wkGetUrl(cat)
     if not url or not httpRequest then return end
     if type(embed.image) == "string" then embed.image = { url = embed.image } end
@@ -11154,38 +11249,40 @@ task.spawn(function()  -- webhook: gamemode enter/leave
     while task.wait(0.5) do
         local mode = State.currentMode
         if mode ~= wkLastMode then
-            if mode then
-                wkSend("Gamemode", {
-                    title = "Gamemode Entered :video_game:",
-                    description = "**" .. (WK_MODE_NAMES[mode] or (MODE_BY_ID[mode] and MODE_BY_ID[mode].name) or tostring(mode)) .. "** started.",
-                    color = 0x2196F3,
-                    image = wkAssetUrl(wkModeIcon(mode)),
-                    fields = { { name = "Gamemode", value = WK_MODE_NAMES[mode] or (MODE_BY_ID[mode] and MODE_BY_ID[mode].name) or tostring(mode), inline = true } },
-                })
-            elseif wkLastMode then
-                local wv = State.currentWave
-                local rm = State.currentRoom
-                local tr = State.currentTrialRoom
-                local detail = nil
-                if wv and wv > 0 then
-                    detail = "Waves cleared: " .. tostring(wv)
-                elseif rm and rm > 0 then
-                    detail = "Rooms cleared: " .. tostring(rm)
-                elseif tr and tr > 0 then
-                    detail = "Rooms cleared: " .. tostring(tr)
+            if wkIsEnabled("Gamemode") then
+                if mode then
+                    wkSend("Gamemode", {
+                        title = "Gamemode Entered :video_game:",
+                        description = "**" .. (WK_MODE_NAMES[mode] or (MODE_BY_ID[mode] and MODE_BY_ID[mode].name) or tostring(mode)) .. "** started.",
+                        color = 0x2196F3,
+                        image = wkAssetUrl(wkModeIcon(mode)),
+                        fields = { { name = "Gamemode", value = WK_MODE_NAMES[mode] or (MODE_BY_ID[mode] and MODE_BY_ID[mode].name) or tostring(mode), inline = true } },
+                    })
+                elseif wkLastMode then
+                    local wv = State.currentWave
+                    local rm = State.currentRoom
+                    local tr = State.currentTrialRoom
+                    local detail = nil
+                    if wv and wv > 0 then
+                        detail = "Waves cleared: " .. tostring(wv)
+                    elseif rm and rm > 0 then
+                        detail = "Rooms cleared: " .. tostring(rm)
+                    elseif tr and tr > 0 then
+                        detail = "Rooms cleared: " .. tostring(tr)
+                    end
+                    wkModeTotals[wkLastMode] = (wkModeTotals[wkLastMode] or 0) + (wv or rm or tr or 0)
+                    wkSend("Gamemode", {
+                        title = "Gamemode Left :checkered_flag:",
+                        description = "**" .. (WK_MODE_NAMES[wkLastMode] or (MODE_BY_ID[wkLastMode] and MODE_BY_ID[wkLastMode].name) or tostring(wkLastMode)) .. "** finished.",
+                        color = 0xF44336,
+                        image = wkAssetUrl(wkModeIcon(wkLastMode)),
+                        fields = {
+                            { name = "Gamemode", value = WK_MODE_NAMES[wkLastMode] or (MODE_BY_ID[wkLastMode] and MODE_BY_ID[wkLastMode].name) or tostring(wkLastMode), inline = true },
+                            { name = "Result", value = detail or "Exited", inline = true },
+                            { name = "Total", value = tostring(wkModeTotals[wkLastMode] or 0) .. " waves", inline = true },
+                        },
+                    })
                 end
-                wkModeTotals[wkLastMode] = (wkModeTotals[wkLastMode] or 0) + (wv or rm or tr or 0)
-                wkSend("Gamemode", {
-                    title = "Gamemode Left :checkered_flag:",
-                    description = "**" .. (WK_MODE_NAMES[wkLastMode] or (MODE_BY_ID[wkLastMode] and MODE_BY_ID[wkLastMode].name) or tostring(wkLastMode)) .. "** finished.",
-                    color = 0xF44336,
-                    image = wkAssetUrl(wkModeIcon(wkLastMode)),
-                    fields = {
-                        { name = "Gamemode", value = WK_MODE_NAMES[wkLastMode] or (MODE_BY_ID[wkLastMode] and MODE_BY_ID[wkLastMode].name) or tostring(wkLastMode), inline = true },
-                        { name = "Result", value = detail or "Exited", inline = true },
-                        { name = "Total", value = tostring(wkModeTotals[wkLastMode] or 0) .. " waves", inline = true },
-                    },
-                })
             end
             wkLastMode = mode
         end
@@ -11200,27 +11297,13 @@ task.spawn(function()  -- webhook: gacha
         if not b then continue end
         local okc = pcall(function()
             b:Connect(function(a1, p2, p3)
+                if not wkIsEnabled("Gacha") then return end
                 pcall(function()
                     if a1 ~= true or type(p3) ~= "table" then return end
                     if tick() - (wkLastSend.Gacha or 0) < 0.35 then return end
                     wkLastSend.Gacha = tick()
-                    local items = {}
-                    if type(p3.Rolls) == "table" then
-                        for _, r in ipairs(p3.Rolls) do
-                            if type(r) == "table" then
-                                table.insert(items, { rarity = r.RolledRarity or p3.RolledRarity or "Common", item = r.RolledItem })
-                            end
-                        end
-                    end
-                    if #items == 0 then
-                        table.insert(items, { rarity = p3.RolledRarity or "Common", item = nil })
-                    end
-                    local raritySet = nil
-                    local filter = selectedMultiValues(Options.WK_GachaRarities and Options.WK_GachaRarities.Value)
-                    if #filter > 0 then
-                        raritySet = {}
-                        for _, r in ipairs(filter) do raritySet[r] = true end
-                    end
+                    local items = wkExtractRolls(p3)
+                    local raritySet = wkBuildRaritySet("WK_GachaRarities")
                     local gc = nil
                     pcall(function() gc = promoLibrary.getConfig("GachaConfig") end)
                     for _, it in ipairs(items) do
@@ -11261,18 +11344,14 @@ task.spawn(function()  -- webhook: grimoire
         if not b then continue end
         local okc = pcall(function()
             b:Connect(function(a1, p2, p3)
+                if not wkIsEnabled("Grimoire") then return end
                 pcall(function()
                     if a1 ~= true or type(p3) ~= "table" then return end
                     if tick() - (wkLastSend.Grimoire or 0) < 0.35 then return end
                     wkLastSend.Grimoire = tick()
                     local item = p3.RolledItem
                     local rarity = p3.RolledRarity or (type(item) == "table" and item.Rarity) or "Common"
-                    local raritySet = nil
-                    local filter = selectedMultiValues(Options.WK_GrimoireRarities and Options.WK_GrimoireRarities.Value)
-                    if #filter > 0 then
-                        raritySet = {}
-                        for _, r in ipairs(filter) do raritySet[r] = true end
-                    end
+                    local raritySet = wkBuildRaritySet("WK_GrimoireRarities")
                     if raritySet and not raritySet[rarity] then return end
                     local name = type(item) == "table" and item.Name or rarity
                     local icon = type(item) == "table" and item.Icon
@@ -11302,27 +11381,13 @@ task.spawn(function()  -- webhook: titan
         if not b then continue end
         local okc = pcall(function()
             b:Connect(function(a1, p2, p3)
+                if not wkIsEnabled("Titan") then return end
                 pcall(function()
                     if a1 ~= true or type(p3) ~= "table" then return end
                     if tick() - (wkLastSend.Titan or 0) < 0.35 then return end
                     wkLastSend.Titan = tick()
-                    local items = {}
-                    if type(p3.Rolls) == "table" then
-                        for _, r in ipairs(p3.Rolls) do
-                            if type(r) == "table" then
-                                table.insert(items, { rarity = r.RolledRarity or p3.RolledRarity or "Common", item = r.RolledItem })
-                            end
-                        end
-                    end
-                    if #items == 0 then
-                        table.insert(items, { rarity = p3.RolledRarity or "Common", item = nil })
-                    end
-                    local raritySet = nil
-                    local filter = selectedMultiValues(Options.WK_TitanRarities and Options.WK_TitanRarities.Value)
-                    if #filter > 0 then
-                        raritySet = {}
-                        for _, r in ipairs(filter) do raritySet[r] = true end
-                    end
+                    local items = wkExtractRolls(p3)
+                    local raritySet = wkBuildRaritySet("WK_TitanRarities")
                     local tc = nil
                     pcall(function() tc = promoLibrary.getConfig("TitansConfig") end)
                     for _, it in ipairs(items) do
@@ -11363,27 +11428,13 @@ task.spawn(function()  -- webhook: sword
         if not b then continue end
         local okc = pcall(function()
             b:Connect(function(a1, p2, p3)
+                if not wkIsEnabled("Sword") then return end
                 pcall(function()
                     if a1 ~= true or type(p3) ~= "table" then return end
                     if tick() - (wkLastSend.Sword or 0) < 0.35 then return end
                     wkLastSend.Sword = tick()
-                    local items = {}
-                    if type(p3.Rolls) == "table" then
-                        for _, r in ipairs(p3.Rolls) do
-                            if type(r) == "table" then
-                                table.insert(items, { rarity = r.RolledRarity or p3.RolledRarity or "Common", item = r.RolledItem })
-                            end
-                        end
-                    end
-                    if #items == 0 then
-                        table.insert(items, { rarity = p3.RolledRarity or "Common", item = nil })
-                    end
-                    local raritySet = nil
-                    local filter = selectedMultiValues(Options.WK_SwordRarities and Options.WK_SwordRarities.Value)
-                    if #filter > 0 then
-                        raritySet = {}
-                        for _, r in ipairs(filter) do raritySet[r] = true end
-                    end
+                    local items = wkExtractRolls(p3)
+                    local raritySet = wkBuildRaritySet("WK_SwordRarities")
                     local sc = nil
                     pcall(function() sc = promoLibrary.getConfig("SwordConfig") end)
                     for _, it in ipairs(items) do
@@ -11424,20 +11475,15 @@ task.spawn(function()  -- webhook: player passive
         if not b then continue end
         local okc = pcall(function()
             b:Connect(function(a1, p2, p3)
+                if not wkIsEnabled("PlayerPassive") then return end
                 pcall(function()
                     if a1 ~= true or type(p3) ~= "table" then return end
                     if tick() - (wkLastSend.PlayerPassive or 0) < 0.35 then return end
                     wkLastSend.PlayerPassive = tick()
                     local passive = p3.ActivePassive
                     local rarity = p3.RolledRarity or (type(passive) == "table" and passive.Rarity) or "Common"
-                    local rarityFilter = selectedMultiValues(Options.WK_PlayerPassiveRarities and Options.WK_PlayerPassiveRarities.Value)
-                    if #rarityFilter > 0 then
-                        local matched = false
-                        for _, r in ipairs(rarityFilter) do
-                            if r == rarity then matched = true break end
-                        end
-                        if not matched then return end
-                    end
+                    local raritySet = wkBuildRaritySet("WK_PlayerPassiveRarities")
+                    if raritySet and not raritySet[rarity] then return end
                     local name = type(passive) == "table" and passive.Name or rarity
                     local icon = type(passive) == "table" and passive.Icon
                     wkSend("PlayerPassive", {
@@ -11465,17 +11511,13 @@ task.spawn(function()  -- webhook: pet (egg)
         if not b then continue end
         local okc = pcall(function()
             b:Connect(function(p1, p2, p3)
+                if not wkIsEnabled("Pets") then return end
                 pcall(function()
                     local pets = type(p2) == "table" and p2 or nil
                     if not pets then return end
                     local now = tick()
                     local petsAllowed = now - (wkLastSend.Pets or 0) >= 0.5
-                    local raritySet = nil
-                    local filter = selectedMultiValues(Options.WK_PetRarities and Options.WK_PetRarities.Value)
-                    if #filter > 0 then
-                        raritySet = {}
-                        for _, r in ipairs(filter) do raritySet[r] = true end
-                    end
+                    local raritySet = wkBuildRaritySet("WK_PetRarities")
                     for _, pet in ipairs(pets) do
                         if type(pet) ~= "table" then continue end
                         local pid = pet.PetId or pet.Name
@@ -11545,7 +11587,7 @@ local wkSideSeeded = false
 task.spawn(function()  -- webhook: side quest
     if setthreadidentity then pcall(setthreadidentity, 8) end
     while task.wait(1) do
-        if not (Options.WK_SideQuest and Options.WK_SideQuest.Value) then continue end
+        if not wkIsEnabled("SideQuest") then continue end
         if not promoEnsureLibrary() then continue end
         local d = promoPlayerData and promoPlayerData.Data
         if not d or type(d.SideQuests) ~= "table" then continue end
@@ -11588,7 +11630,7 @@ local wkGlobalSeeded = false
 task.spawn(function()  -- webhook: global quest
     if setthreadidentity then pcall(setthreadidentity, 8) end
     while task.wait(1) do
-        if not (Options.WK_GlobalQuest and Options.WK_GlobalQuest.Value) then continue end
+        if not wkIsEnabled("GlobalQuest") then continue end
         if not promoEnsureLibrary() then continue end
         local st = nil
         pcall(function()
@@ -11619,34 +11661,13 @@ task.spawn(function()  -- webhook: global quest
 end)
 
 local function wkFormatNumber(v)
-    v = tonumber(v) or 0
-    local formatted = nil
-    pcall(function()
-        if promoLibrary then
-            local fu = promoLibrary.getUtil("FormatUtil")
-            if fu and fu.Number then
-                formatted = fu.Number(v, 1)
-            end
-        end
-    end)
-    if formatted ~= nil then return tostring(formatted) end
-    local abs = math.abs(v)
-    if abs >= 1e12 then
-        return string.format("%.2fT", v / 1e12)
-    elseif abs >= 1e9 then
-        return string.format("%.2fB", v / 1e9)
-    elseif abs >= 1e6 then
-        return string.format("%.2fM", v / 1e6)
-    elseif abs >= 1e3 then
-        return string.format("%.2fK", v / 1e3)
-    end
-    return tostring(v)
+    return formatShortNumber(v, 2, promoLibrary)
 end
 
 task.spawn(function()  -- webhook: stats (30min)
     if setthreadidentity then pcall(setthreadidentity, 8) end
     while task.wait(30) do
-        if not (Options.WK_Stats and Options.WK_Stats.Value) then continue end
+        if not wkIsEnabled("Stats") then continue end
         pcall(function()
             local fn = ReplicatedStorage.SimpleWorld.Library.Network.Functions:FindFirstChild("GetPlayerData")
             local ok, d = pcall(function() return fn:InvokeServer() end)
@@ -11907,7 +11928,7 @@ end
 
 task.spawn(function()  -- relics: farm loop
     if setthreadidentity then pcall(setthreadidentity, 8) end
-    while task.wait(0.5) do
+    while true do
         local reason = relicsPauseReason()
         if reason then
             if relicsHovering and not State.currentMode and not (Options.AutoFarm and Options.AutoFarm.Value) then
@@ -11915,13 +11936,15 @@ task.spawn(function()  -- relics: farm loop
                 disableHover()
             end
             UiBus.set(RelicStatusParagraph, reason == "Off" and "Status: Idle" or ("Status: Paused (" .. reason .. ")"))
+            task.wait(reason == "Off" and 1 or 0.5)
             continue
         end
         if not relicsEnsureLibrary() or not (relicsData and relicsData.Ready) then
             UiBus.set(RelicStatusParagraph, "Status: Loading data...")
+            task.wait(0.5)
             continue
         end
-        if tick() - relicsLastFarm < 0.6 then continue end
+        if tick() - relicsLastFarm < 0.6 then task.wait(0.3); continue end
         relicsLastFarm = tick()
 
         local selected = selectedMultiValues(Options.RelicFarmSelect and Options.RelicFarmSelect.Value)
@@ -11958,6 +11981,7 @@ task.spawn(function()  -- relics: farm loop
                 relicsHovering = false
                 disableHover()
             end
+            task.wait(0.5)
             continue
         end
 
@@ -11996,12 +12020,14 @@ task.spawn(function()  -- relics: farm loop
                     goToBossArea(info.world, info.boss, info.model)
                 end
             end
+            task.wait(0.5)
             continue
         end
 
         local info = RELIC_BOSSES[target]
         UiBus.set(RelicStatusParagraph, "Status: Farming " .. tostring(target) .. " (" .. tostring(info and info.boss or "?") .. " - World " .. tostring(info and info.world or "?") .. ")...")
         relicsKillBoss(target)
+        task.wait(0.5)
     end
 end)
 
@@ -12041,25 +12067,7 @@ task.spawn(function()  -- relics: upgrade loop
         local entry = owned[target]
         local level = tonumber(entry.Level) or 0
         local asc = tonumber(entry.Ascension) or 0
-        local needAsc = false
-        local rc = relicsLib.getConfig("Relics")
-        local ascList = rc and rc.Ascensions
-        if type(ascList) == "table" and #ascList > 0 then
-            for idx, a in ipairs(ascList) do
-                local reqLvl = tonumber(type(a) == "table" and a.Level or a) or math.huge
-                if level >= reqLvl and asc < idx then
-                    needAsc = true
-                    break
-                end
-            end
-        else
-            for idx, reqLvl in ipairs({ 25, 50, 75, 100, 150, 200 }) do
-                if level >= reqLvl and asc < idx then
-                    needAsc = true
-                    break
-                end
-            end
-        end
+        local needAsc = needsRelicAscension(relicsLib, level, asc)
         if needAsc then
             UiBus.set(RelicUpgradeParagraph, "Status: Ascending " .. tostring(target) .. " (Lv" .. tostring(level) .. ")...")
             pcall(function()
@@ -12186,7 +12194,6 @@ local function potionOwned(itemId)
     return d ~= nil and (tonumber(d[itemId]) or 0) > 0
 end
 
-local potionPaused = {}
 local function potionCategoryActive()
     pcall(function()
         local stateBridge = Bridges.get("PotionState")
@@ -13118,7 +13125,7 @@ local function hwCollectGoldenPumpkins()
             local cd = inst:FindFirstChild("PumpkinHuntClick", true)
             local cf = getObjectCFrame(inst)
             if cd and cf then
-                local root = getRootPart()
+                local root = tryGetRootPart()
                 if root and (root.Position - cf.Position).Magnitude > 45 then
                     MovementGoTo(CFrame.new(cf.Position + Vector3.new(0, 3, 0)))
                     task.wait(0.2)
@@ -13418,9 +13425,7 @@ local function buildHalloweenUI()
     local hwHover = false
     task.spawn(function()  -- halloween: unified farm + collectibles loop
         if setthreadidentity then pcall(setthreadidentity, 8) end
-        while task.wait(0.2) do
-            if isMultiplayerPaused() then continue end
-
+        while true do
             local cw = currentWorldNum()
             if (cw == -2 or cw == -3) and cw ~= hwDropdownRegion then
                 pcall(refreshHwEnemies, true)
@@ -13429,6 +13434,17 @@ local function buildHalloweenUI()
             local farmOn = Options.AutoFarmHw and Options.AutoFarmHw.Value
             local totOn = Options.AutoHwTrickOrTreat and Options.AutoHwTrickOrTreat.Value
             local pumpOn = Options.AutoHwGoldenPumpkins and Options.AutoHwGoldenPumpkins.Value
+
+            if not (farmOn or totOn or pumpOn) then
+                if hwHover and not (Options.AutoFarm and Options.AutoFarm.Value) and not State.currentMode then
+                    hwHover = false
+                    disableHover()
+                end
+                task.wait(0.6)
+                continue
+            end
+
+            if isMultiplayerPaused() then task.wait(0.4); continue end
 
             local blockedByGlobal = questSystemsActive()
                 or (Options.AutoPromotion and Options.AutoPromotion.Value)
@@ -13443,6 +13459,7 @@ local function buildHalloweenUI()
                     hwHover = false
                     disableHover()
                 end
+                task.wait(0.4)
                 continue
             end
 
@@ -13458,6 +13475,7 @@ local function buildHalloweenUI()
                 if targetW == -3 and not checkWorldUnlocked(-3, hwData, hwLib) then
                     hwHover = false
                     disableHover()
+                    task.wait(0.5)
                     continue
                 end
 
@@ -13499,17 +13517,30 @@ local function buildHalloweenUI()
                     disableHover()
                 end
             end
+            task.wait(0.2)
         end
     end)
 
     task.spawn(function()  -- halloween: automation loop
         if setthreadidentity then pcall(setthreadidentity, 8) end
         local lastTree, lastAbra, lastLantern, curseLastFire = 0, 0, 0, 0
-        while task.wait(0.4) do
-            if not hwEnsure() or not (hwData and hwData.Ready and hwData.Data) then continue end
+        while true do
+            local anyHwAuto = (Options.AutoHwArmCurses and Options.AutoHwArmCurses.Value)
+                or (Options.AutoHwSpendPoints and Options.AutoHwSpendPoints.Value)
+                or (Options.AutoHwPrestige and Options.AutoHwPrestige.Value)
+                or (Options.AutoHwSoulLantern and Options.AutoHwSoulLantern.Value)
+                or (Options.AutoHwAbracadabra and Options.AutoHwAbracadabra.Value)
+                or (Options.AutoHwSkillTree and Options.AutoHwSkillTree.Value)
+            if not anyHwAuto then
+                task.wait(1)
+                continue
+            end
+            if not hwEnsure() or not (hwData and hwData.Ready and hwData.Data) or isMultiplayerPaused() then
+                task.wait(0.5)
+                continue
+            end
             local d = hwData.Data
             local now = tick()
-            if isMultiplayerPaused() then continue end
 
             -- 1. Auto Arm Curses (Halloween Raid)
             if Options.AutoHwArmCurses and Options.AutoHwArmCurses.Value and now - curseLastFire >= 2 then
@@ -13639,6 +13670,7 @@ local function buildHalloweenUI()
                     end
                 end)
             end
+            task.wait(0.4)
         end
     end)
 end
@@ -13786,19 +13818,22 @@ task.delay(2, function()
         })
     end)
 
-    task.spawn(function()  -- stop button visibility
-        if setthreadidentity then pcall(setthreadidentity, 8) end
-        while task.wait(0.3) do
-            local anyOn = false
-            for _, key in ipairs({ "AutoBallServerHop", "AutoCrowServerHop", "AutoCommandmentServerHop", "AutoPochitaServerHop" }) do
-                if Options[key] and Options[key].Value then
-                    anyOn = true
-                    break
-                end
+    local function updateStopBtnVisibility()
+        local anyOn = false
+        for _, key in ipairs({ "AutoBallServerHop", "AutoCrowServerHop", "AutoCommandmentServerHop", "AutoPochitaServerHop" }) do
+            if Options[key] and Options[key].Value then
+                anyOn = true
+                break
             end
-            stopBtn.Visible = anyOn
         end
-    end)
+        stopBtn.Visible = anyOn
+    end
+    for _, key in ipairs({ "AutoBallServerHop", "AutoCrowServerHop", "AutoCommandmentServerHop", "AutoPochitaServerHop" }) do
+        if Options[key] and Options[key].OnChanged then
+            Options[key]:OnChanged(updateStopBtnVisibility)
+        end
+    end
+    updateStopBtnVisibility()
 
     UserInputService.InputBegan:Connect(function(input, gp)
         if gp then return end
@@ -13810,10 +13845,13 @@ task.delay(2, function()
 end)
 
 while true do
-    task.wait(0.2)
+    task.wait(0.25)
     for paragraph, text in pairs(UiBus) do
         if type(paragraph) == "table" and paragraph.SetDesc then
-            pcall(function() paragraph:SetDesc(text) end)
+            if UiBusLast[paragraph] ~= text then
+                UiBusLast[paragraph] = text
+                pcall(function() paragraph:SetDesc(text) end)
+            end
             UiBus[paragraph] = nil
         end
     end
