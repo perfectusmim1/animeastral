@@ -568,13 +568,13 @@ Tabs.Animation:AddSlider("AnimSpeedChar", {
     Title = "Character Multiplier",
     Description = "Walk, idle, combat, dash animations",
     Min = 1, Max = 5, Default = 2, Rounding = 0.1,
-    Callback = function(v) AnimSpeed.charMult = v end,
+    Callback = function(v) AnimSpeed.charMult = tonumber(v) or 1 end,
 })
 Tabs.Animation:AddSlider("AnimSpeedUI", {
     Title = "UI Multiplier",
     Description = "Menus, fades, panels, sliders",
     Min = 1, Max = 5, Default = 2, Rounding = 0.1,
-    Callback = function(v) AnimSpeed.uiMult = v end,
+    Callback = function(v) AnimSpeed.uiMult = tonumber(v) or 1 end,
 })
 
 if Options.AnimSpeedEnabled then
@@ -585,30 +585,38 @@ end
 
 if hookmetamethod and checkcaller then
     local oldNC
-    local deferFn = task.defer or task.spawn
     oldNC = hookmetamethod(game, "__namecall", function(self, ...)
-        if AnimSpeed.enabled and not checkcaller() then
+        if not checkcaller() and AnimSpeed.enabled then
             local m = getnamecallmethod()
             if m == "AdjustSpeed" then
-                return oldNC(self, select(1, ...) * AnimSpeed.charMult)
+                local spd = tonumber((select(1, ...)))
+                local charMult = tonumber(AnimSpeed.charMult)
+                if spd and charMult and charMult > 0 then
+                    return oldNC(self, spd * charMult)
+                end
             elseif m == "LoadAnimation" or m == "PlayAnimation" then
                 local track = oldNC(self, ...)
                 if typeof(track) == "Instance" and track:IsA("AnimationTrack") then
-                    deferFn(pcall, track.AdjustSpeed, track, AnimSpeed.charMult)
+                    local charMult = tonumber(AnimSpeed.charMult) or 1
+                    task.spawn(function() pcall(track.AdjustSpeed, track, charMult) end)
                 end
                 return track
-            elseif m == "Create" and rawequal(self, TweenService) then
+            elseif m == "Create" and typeof(self) == "Instance" and self.ClassName == "TweenService" then
                 local inst, info, props = ...
-                if typeof(info) == "TweenInfo" and AnimSpeed.uiMult > 0 then
-                    local scaled = TweenInfo.new(
-                        info.Time / AnimSpeed.uiMult,
+                local uiMult = tonumber(AnimSpeed.uiMult)
+                if typeof(info) == "TweenInfo" and uiMult and uiMult > 0 then
+                    local okScale, scaled = pcall(
+                        TweenInfo.new,
+                        info.Time / uiMult,
                         info.EasingStyle,
                         info.EasingDirection,
                         info.RepeatCount,
                         info.Reverses,
                         info.DelayTime
                     )
-                    return oldNC(self, inst, scaled, props)
+                    if okScale and scaled then
+                        return oldNC(self, inst, scaled, props)
+                    end
                 end
             end
         end
@@ -1095,7 +1103,7 @@ clickCooldown = 0.25
 Tabs.Farm:AddToggle("PerfectPosition", { Title = "Perfect Position", Default = false })
 Tabs.Farm:AddToggle("FastTeleportFarm", { Title = "Fast Teleport Farm", Default = false })
 Tabs.Farm:AddToggle("FixedHeightFarm", { Title = "Fixed Height (Hover Farm)", Default = false })
-Tabs.Farm:AddSlider("FarmHeight", { Title = "Farm Height", Description = "", Min = 1, Max = 50, Default = 6, Rounding = 0.5, Callback = function(v) FarmHeightValue = v end })
+Tabs.Farm:AddSlider("FarmHeight", { Title = "Farm Height", Description = "", Min = 1, Max = 50, Default = 6, Rounding = 0.5, Callback = function(v) FarmHeightValue = tonumber(v) or 6 end })
 
 Tabs.Farm:AddSection("Farm Loadout")
 Tabs.Farm:AddToggle("FarmLoadout", { Title = "Equip Loadout on Farm", Default = false })
@@ -1586,6 +1594,16 @@ function Bridges.fire(bridgeName, payload, tuplePayload)
         if bridge then pcall(function() bridge:Fire(payload) end) end
     end
 end
+function Bridges.fireGachaRoll(worldKey)
+    local id = resolveBridgeId("GachaRoll")
+    local ev = getBridgeEvent()
+    if id and ev then
+        pcall(function() ev:FireServer({ worldKey, id }) end)
+    else
+        local b = Bridges.get("GachaRoll")
+        if b then pcall(function() b:Fire(worldKey) end) end
+    end
+end
 
 local lastLeaveFire = 0
 
@@ -1709,10 +1727,28 @@ local function getBridgeNet2Module()
     return BridgeNet2Module
 end
 
-function resolveBridgeId(bridgeName)
-
+function resolveBridgeId(bridgeName, timeoutSec)
     if cachedBridgeMap and cachedBridgeMap[bridgeName] then
         return cachedBridgeMap[bridgeName]
+    end
+
+    local folder = getBridgeFolder()
+    local stor = folder and folder:FindFirstChild("identifierStorage")
+    if stor then
+        local attr = stor:GetAttribute(bridgeName)
+        if type(attr) == "string" and attr ~= "" then
+            cachedBridgeMap = cachedBridgeMap or {}
+            cachedBridgeMap[bridgeName] = attr
+            return attr
+        end
+    end
+    if folder then
+        local fattr = folder:GetAttribute(bridgeName)
+        if type(fattr) == "string" and fattr ~= "" then
+            cachedBridgeMap = cachedBridgeMap or {}
+            cachedBridgeMap[bridgeName] = fattr
+            return fattr
+        end
     end
 
     if cachedIsXeno == nil then
@@ -1730,30 +1766,32 @@ function resolveBridgeId(bridgeName)
     end
 
     if not cachedIsXeno then
-
-        if not cachedBridgeMap then
-            cachedBridgeMap = buildBridgeIdentifierMap()
+        local now = tick()
+        if not cachedBridgeMap or (now - (Bridges._lastScan or 0) >= 5) then
+            Bridges._lastScan = now
+            local scanned = buildBridgeIdentifierMap()
+            if not cachedBridgeMap then
+                cachedBridgeMap = scanned or {}
+            elseif type(scanned) == "table" then
+                for k, v in pairs(scanned) do
+                    if cachedBridgeMap[k] == nil then cachedBridgeMap[k] = v end
+                end
+            end
         end
         if cachedBridgeMap[bridgeName] then return cachedBridgeMap[bridgeName] end
     else
         if not cachedBridgeMap then cachedBridgeMap = {} end
     end
 
-    local bn2 = getBridgeNet2Module()
-    if bn2 and bn2.ReferenceIdentifier then
-        local ok, id = pcall(bn2.ReferenceIdentifier, bridgeName, 5)
-        if ok and id and type(id) == "string" then
-            cachedBridgeMap[bridgeName] = id
-            return id
-        end
-    end
-
-    local stor = getBridgeFolder() and getBridgeFolder():FindFirstChild("identifierStorage")
-    if stor then
-        local attr = stor:GetAttribute(bridgeName)
-        if attr then
-            cachedBridgeMap[bridgeName] = attr
-            return attr
+    local waitTime = timeoutSec == nil and 1.5 or timeoutSec
+    if waitTime > 0 then
+        local bn2 = getBridgeNet2Module()
+        if bn2 and bn2.ReferenceIdentifier then
+            local ok, id = pcall(bn2.ReferenceIdentifier, bridgeName, waitTime)
+            if ok and id and type(id) == "string" and id ~= "" then
+                cachedBridgeMap[bridgeName] = id
+                return id
+            end
         end
     end
 
@@ -1779,21 +1817,23 @@ local function hookGateBridge()
             if not RaidAnnouncement then return end
 
             RaidAnnouncement:Connect(function(data)
-                if type(data) == "table" and data.NotifyKind == "GamemodeOpen" and data.GateTeleport == true then
-                    if data.Key ~= nil and tostring(data.Key) ~= "World5" then return end
-                    local rank = data.GateRank
-                    if type(rank) ~= "string" or rank == "" then
-                        local txt = (tostring(data.Name or "") .. " " .. tostring(data.Title or "")):lower()
-                        if txt:find("red gate", 1, true) then
-                            rank = "Red"
-                        else
-                            rank = tostring(data.Name or data.Title or ""):match("Rank%s+([A-Z]+)")
+                pcall(function()
+                    if type(data) == "table" and data.NotifyKind == "GamemodeOpen" and data.GateTeleport == true then
+                        if data.Key ~= nil and tostring(data.Key) ~= "World5" then return end
+                        local rank = data.GateRank
+                        if type(rank) ~= "string" or rank == "" then
+                            local txt = (tostring(data.Name or "") .. " " .. tostring(data.Title or "")):lower()
+                            if txt:find("red gate", 1, true) then
+                                rank = "Red"
+                            else
+                                rank = tostring(data.Name or data.Title or ""):match("Rank%s+([A-Z]+)")
+                            end
                         end
+                        GateBridgeOpen = true
+                        GateBridgeRank = rank
+                        GateBridgeTime = tick()
                     end
-                    GateBridgeOpen = true
-                    GateBridgeRank = rank
-                    GateBridgeTime = tick()
-                end
+                end)
             end)
         end)
     end)
@@ -1804,10 +1844,11 @@ local function preloadAllBridges()
         if setthreadidentity then pcall(setthreadidentity, 8) end
         pcall(function()
             if not cachedBridgeMap then
+                Bridges._lastScan = tick()
                 cachedBridgeMap = buildBridgeIdentifierMap() or {}
             end
             for _, bName in ipairs(ALL_BRIDGES) do
-                resolveBridgeId(bName)
+                resolveBridgeId(bName, 0)
             end
         end)
         pcall(hookGateBridge)
@@ -5536,9 +5577,7 @@ task.spawn(function()  -- gacha roll loop
             local label = selected[math.random(1, #selected)]
             local world = GACHA_DISPLAY_TO_WORLD[label]
             if world then
-                pcall(function()
-                    getBridgeEvent():FireServer({ world, resolveBridgeId("GachaRoll") })
-                end)
+                Bridges.fireGachaRoll(world)
             end
         end
         task.wait(0.04)
@@ -5612,18 +5651,20 @@ task.spawn(function()  -- player passive: state listen
         local stateBridge = Bridges.get("PlayerPassiveResult")
         if stateBridge then
             stateBridge:Connect(function(a1, p2, p3)
-                if a1 ~= true or type(p3) ~= "table" then return end
-                if p3.ActivePassive then cachedPlayerPassive = p3.ActivePassive end
-                if not (Options.AutoRollPlayerPassive and Options.AutoRollPlayerPassive.Value) then
-                    playerPassiveStop = false
-                    return
-                end
-                if p3.RolledRarity then
-                    local target = Options.PlayerPassiveRarity and Options.PlayerPassiveRarity.Value
-                    if target and p3.RolledRarity == target then
-                        playerPassiveStop = true
+                pcall(function()
+                    if a1 ~= true or type(p3) ~= "table" then return end
+                    if p3.ActivePassive then cachedPlayerPassive = p3.ActivePassive end
+                    if not (Options.AutoRollPlayerPassive and Options.AutoRollPlayerPassive.Value) then
+                        playerPassiveStop = false
+                        return
                     end
-                end
+                    if p3.RolledRarity then
+                        local target = Options.PlayerPassiveRarity and Options.PlayerPassiveRarity.Value
+                        if target and p3.RolledRarity == target then
+                            playerPassiveStop = true
+                        end
+                    end
+                end)
             end)
         end
     end)
@@ -6967,9 +7008,7 @@ local function gqKill(entry)
 end
 
 local function gqRoll(worldStr)
-    pcall(function()
-        getBridgeEvent():FireServer({ worldStr, resolveBridgeId("GachaRoll") })
-    end)
+    Bridges.fireGachaRoll(worldStr)
     task.wait(0.05)
 end
 
@@ -7732,27 +7771,29 @@ task.spawn(function()  -- pet passive: state listen
         local stateBridge = Bridges.get("PetPassiveState")
         if not stateBridge then return end
         stateBridge:Connect(function(data)
-            if type(data) ~= "table" or type(data.PetPassives) ~= "table" then return end
-            cachedPetPassives = data.PetPassives
-            if not (Options.AutoRollPetPassive and Options.AutoRollPetPassive.Value) then
-                petStopPending = false
-                return
-            end
-            local target = Options.PetPassiveRarity and Options.PetPassiveRarity.Value
-            if not target then return end
-            local selectedDisplays = selectedMultiValues(Options.PetPassivePets and Options.PetPassivePets.Value)
-            local allAtTarget = #selectedDisplays > 0
-            for _, display in ipairs(selectedDisplays) do
-                local entry = PET_DISPLAY_TO_ENTRY[display]
-                local passive = entry and data.PetPassives[entry.id]
-                if not (passive and type(passive) == "table" and passive.Rarity == target) then
-                    allAtTarget = false
-                    break
+            pcall(function()
+                if type(data) ~= "table" or type(data.PetPassives) ~= "table" then return end
+                cachedPetPassives = data.PetPassives
+                if not (Options.AutoRollPetPassive and Options.AutoRollPetPassive.Value) then
+                    petStopPending = false
+                    return
                 end
-            end
-            if allAtTarget then
-                petStopPending = true
-            end
+                local target = Options.PetPassiveRarity and Options.PetPassiveRarity.Value
+                if not target then return end
+                local selectedDisplays = selectedMultiValues(Options.PetPassivePets and Options.PetPassivePets.Value)
+                local allAtTarget = #selectedDisplays > 0
+                for _, display in ipairs(selectedDisplays) do
+                    local entry = PET_DISPLAY_TO_ENTRY[display]
+                    local passive = entry and data.PetPassives[entry.id]
+                    if not (passive and type(passive) == "table" and passive.Rarity == target) then
+                        allAtTarget = false
+                        break
+                    end
+                end
+                if allAtTarget then
+                    petStopPending = true
+                end
+            end)
         end)
     end)
 end)
@@ -7977,25 +8018,27 @@ task.spawn(function()  -- sword passive: setup + state
         local stateBridge = Bridges.get("SwordPassiveState")
         if stateBridge then
             stateBridge:Connect(function(data)
-                if type(data) ~= "table" or type(data.SwordPassives) ~= "table" then return end
-                cachedSwordPassives = data.SwordPassives
-                if not (Options.AutoRollSwordPassive and Options.AutoRollSwordPassive.Value) then
-                    swordStopPending = false
-                    return
-                end
-                local target = Options.SwordPassiveRarity and Options.SwordPassiveRarity.Value
-                if not target then return end
-                local selectedDisplays = selectedMultiValues(Options.SwordPassiveSwords and Options.SwordPassiveSwords.Value)
-                local allAtTarget = #selectedDisplays > 0
-                for _, display in ipairs(selectedDisplays) do
-                    local entry = SWORD_DISPLAY_TO_ENTRY[display]
-                    local passive = entry and data.SwordPassives[entry.id]
-                    if not (passive and type(passive) == "table" and passive.Rarity == target) then
-                        allAtTarget = false
-                        break
+                pcall(function()
+                    if type(data) ~= "table" or type(data.SwordPassives) ~= "table" then return end
+                    cachedSwordPassives = data.SwordPassives
+                    if not (Options.AutoRollSwordPassive and Options.AutoRollSwordPassive.Value) then
+                        swordStopPending = false
+                        return
                     end
-                end
-                if allAtTarget then swordStopPending = true end
+                    local target = Options.SwordPassiveRarity and Options.SwordPassiveRarity.Value
+                    if not target then return end
+                    local selectedDisplays = selectedMultiValues(Options.SwordPassiveSwords and Options.SwordPassiveSwords.Value)
+                    local allAtTarget = #selectedDisplays > 0
+                    for _, display in ipairs(selectedDisplays) do
+                        local entry = SWORD_DISPLAY_TO_ENTRY[display]
+                        local passive = entry and data.SwordPassives[entry.id]
+                        if not (passive and type(passive) == "table" and passive.Rarity == target) then
+                            allAtTarget = false
+                            break
+                        end
+                    end
+                    if allAtTarget then swordStopPending = true end
+                end)
             end)
         end
     end)
@@ -8897,9 +8940,7 @@ local function promoOpenEgg()
 end
 
 local function promoRollGacha(worldKey)
-    pcall(function()
-        getBridgeEvent():FireServer({ worldKey, resolveBridgeId("GachaRoll") })
-    end)
+    Bridges.fireGachaRoll(worldKey)
 end
 
 local function promoBuyAccessory(shopKey, productId)
@@ -11297,8 +11338,8 @@ task.spawn(function()  -- webhook: gacha
         if not b then continue end
         local okc = pcall(function()
             b:Connect(function(a1, p2, p3)
-                if not wkIsEnabled("Gacha") then return end
                 pcall(function()
+                    if not wkIsEnabled("Gacha") then return end
                     if a1 ~= true or type(p3) ~= "table" then return end
                     if tick() - (wkLastSend.Gacha or 0) < 0.35 then return end
                     wkLastSend.Gacha = tick()
@@ -11344,8 +11385,8 @@ task.spawn(function()  -- webhook: grimoire
         if not b then continue end
         local okc = pcall(function()
             b:Connect(function(a1, p2, p3)
-                if not wkIsEnabled("Grimoire") then return end
                 pcall(function()
+                    if not wkIsEnabled("Grimoire") then return end
                     if a1 ~= true or type(p3) ~= "table" then return end
                     if tick() - (wkLastSend.Grimoire or 0) < 0.35 then return end
                     wkLastSend.Grimoire = tick()
@@ -11381,8 +11422,8 @@ task.spawn(function()  -- webhook: titan
         if not b then continue end
         local okc = pcall(function()
             b:Connect(function(a1, p2, p3)
-                if not wkIsEnabled("Titan") then return end
                 pcall(function()
+                    if not wkIsEnabled("Titan") then return end
                     if a1 ~= true or type(p3) ~= "table" then return end
                     if tick() - (wkLastSend.Titan or 0) < 0.35 then return end
                     wkLastSend.Titan = tick()
@@ -11428,8 +11469,8 @@ task.spawn(function()  -- webhook: sword
         if not b then continue end
         local okc = pcall(function()
             b:Connect(function(a1, p2, p3)
-                if not wkIsEnabled("Sword") then return end
                 pcall(function()
+                    if not wkIsEnabled("Sword") then return end
                     if a1 ~= true or type(p3) ~= "table" then return end
                     if tick() - (wkLastSend.Sword or 0) < 0.35 then return end
                     wkLastSend.Sword = tick()
@@ -11475,8 +11516,8 @@ task.spawn(function()  -- webhook: player passive
         if not b then continue end
         local okc = pcall(function()
             b:Connect(function(a1, p2, p3)
-                if not wkIsEnabled("PlayerPassive") then return end
                 pcall(function()
+                    if not wkIsEnabled("PlayerPassive") then return end
                     if a1 ~= true or type(p3) ~= "table" then return end
                     if tick() - (wkLastSend.PlayerPassive or 0) < 0.35 then return end
                     wkLastSend.PlayerPassive = tick()
@@ -11511,8 +11552,8 @@ task.spawn(function()  -- webhook: pet (egg)
         if not b then continue end
         local okc = pcall(function()
             b:Connect(function(p1, p2, p3)
-                if not wkIsEnabled("Pets") then return end
                 pcall(function()
+                    if not wkIsEnabled("Pets") then return end
                     local pets = type(p2) == "table" and p2 or nil
                     if not pets then return end
                     local now = tick()
@@ -12199,18 +12240,20 @@ local function potionCategoryActive()
         local stateBridge = Bridges.get("PotionState")
         if stateBridge then
             stateBridge:Connect(function(data)
-                if type(data) == "table" then
-                    potionActive = {}
-                    potionPaused = {}
-                    potionExpires = {}
-                    for k, v in pairs(data) do
-                        if type(v) == "table" and tonumber(v.ExpiresAt) then
-                            potionActive[k] = true
-                            potionExpires[k] = tonumber(v.ExpiresAt)
-                            if v.Paused == true then potionPaused[k] = true end
+                pcall(function()
+                    if type(data) == "table" then
+                        potionActive = {}
+                        potionPaused = {}
+                        potionExpires = {}
+                        for k, v in pairs(data) do
+                            if type(v) == "table" and tonumber(v.ExpiresAt) then
+                                potionActive[k] = true
+                                potionExpires[k] = tonumber(v.ExpiresAt)
+                                if v.Paused == true then potionPaused[k] = true end
+                            end
                         end
                     end
-                end
+                end)
             end)
         end
     end)
