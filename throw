@@ -1,4 +1,4 @@
-local AUTOEXEC_CODE = [[repeat task.wait() until game:IsLoaded() loadstring(game:HttpGet("PASTE_YOUR_RAW_URL_HERE"))()]]
+local AUTOEXEC_CODE = [[repeat task.wait() until game:IsLoaded() loadstring(game:HttpGet("https://raw.githubusercontent.com/perfectusmim1/animeastral/refs/heads/main/throw"))()]]
 
 local EXPECTED_PLACE_ID = 120219252362013
 local ALLOWED_PLACE_IDS = {
