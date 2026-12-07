@@ -4,7 +4,7 @@
     Generated from live client scripts & runtime state inspection.
 ]=]
 
-local AUTOEXEC_CODE = 'loadstring(game:HttpGet("PASTE_YOUR_RAW_URL_HERE"))()'
+local AUTOEXEC_CODE = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/perfectusmim1/animeastral/refs/heads/main/rollyourheroes"))()'
 
 local ALLOWED_PLACE_IDS = {
     [116401445503772] = true,
