@@ -135,6 +135,9 @@ local STATE = {
     lastMailCheckAt = 0,
     lastDailyTryAt = 0,
     lastGiftTryAt = 0,
+    lastSyncedSellSig = "",
+    optimisticGrades = {},
+    optimisticTraits = {},
 }
 
 local Maid = {
@@ -203,6 +206,8 @@ local GameMod = {
     Coins = safeRequire(ClientFolder, "Coins"),
     TowerResults = safeRequire(ClientFolder, "TowerResults"),
     SoulRunView = safeRequire(ClientFolder, "SoulRunView"),
+    SoulRunWindow = safeRequire(ClientFolder, "SoulRunWindow"),
+    Clouds = safeRequire(ClientFolder, "Clouds"),
 }
 
 local SharedMod = {
@@ -1022,7 +1027,7 @@ local function getTraitNameByKey(traitKey)
 end
 
 local function getHeroPickerOptions()
-    local names = { "Team Leader", "All Equipped Heroes" }
+    local names = { "All Equipped Heroes", "Team Leader" }
     local map = {}
     local cards = {}
     for _, c in ipairs(getCardsSafe()) do
@@ -1226,14 +1231,100 @@ local function getDynamicTraitsList()
     return labels, map
 end
 
-local function syncGameAutoSell(on, rarityIdx, oddsOn, oddsLimit)
+local AUTO_SELL_RARITY_VALUES = { "Any (Chance Only)" }
+for _, rName in ipairs(RARITY_NAMES) do
+    table.insert(AUTO_SELL_RARITY_VALUES, rName)
+end
+
+local function getCardOddsValue(card)
+    if type(card) ~= "table" then
+        return 1
+    end
+    if SharedMod.Cards and SharedMod.Cards.odds then
+        local ok, val = pcall(SharedMod.Cards.odds, card)
+        if ok and type(val) == "number" and val == val then
+            return val
+        end
+    end
+    return 1
+end
+
+local function getAutoSellCutoffStats(mode, manualLimit)
+    local manual = math.max(1, tonumber(manualLimit) or 1000)
+    if mode == "Auto: Strongest Hero" then
+        local bestOdds, bestHero = 0, nil
+        for _, c in ipairs(getCardsSafe()) do
+            local o = getCardOddsValue(c)
+            if o > bestOdds then
+                bestOdds = o
+                bestHero = c
+            end
+        end
+        if bestOdds <= 0 then
+            for _, c in ipairs(getTeamSafe()) do
+                local o = getCardOddsValue(c)
+                if o > bestOdds then
+                    bestOdds = o
+                    bestHero = c
+                end
+            end
+        end
+        if bestOdds > 0 then
+            local bInfo = bestHero and getCardInfo(bestHero)
+            local hName = (bInfo and bInfo.name) or "Strongest Hero"
+            return bestOdds, ("1 in %s (%s)"):format(formatNumberShort(bestOdds), hName), hName
+        end
+        return manual, ("1 in %s (No Heroes)"):format(formatNumberShort(manual)), nil
+    elseif mode == "Auto: Weakest Team Slot" then
+        local minOdds, minHero = math.huge, nil
+        local team = getTeamSafe()
+        for _, c in ipairs(team) do
+            local o = getCardOddsValue(c)
+            if o < minOdds then
+                minOdds = o
+                minHero = c
+            end
+        end
+        if minHero and minOdds < math.huge then
+            local wInfo = getCardInfo(minHero)
+            local hName = (wInfo and wInfo.name) or "Weakest Slot"
+            return minOdds, ("1 in %s (%s)"):format(formatNumberShort(minOdds), hName), hName
+        end
+        return manual, ("1 in %s (Team Empty)"):format(formatNumberShort(manual)), nil
+    end
+    return manual, ("1 in %s (Manual)"):format(formatNumberShort(manual)), nil
+end
+
+local function syncGameAutoSell(on, rarityLabelOrIdx, oddsOn, oddsLimit, cutoffMode)
     local Sell = SharedMod.Sell
+    local rarityOn = true
+    local rarityIdx = 3
+    if rarityLabelOrIdx == "Any (Chance Only)" or rarityLabelOrIdx == "Any (By Odds Only)" or rarityLabelOrIdx == 0 then
+        rarityOn = false
+        rarityIdx = #RARITY_NAMES
+    elseif type(rarityLabelOrIdx) == "string" then
+        rarityIdx = RARITY_INDEX[rarityLabelOrIdx] or 3
+    elseif type(rarityLabelOrIdx) == "number" then
+        rarityIdx = math.clamp(math.floor(rarityLabelOrIdx), 1, #RARITY_NAMES)
+    end
+
+    local serverOdds = math.max(1, tonumber(oddsLimit) or 1000)
+    -- Server Sell.catches uses (upToL + 1e-9 < log10(odds)); nudge down slightly on Auto hero floors so equal odds are KEPT
+    if cutoffMode == "Auto: Strongest Hero" or cutoffMode == "Auto: Weakest Team Slot" then
+        if serverOdds < 1e15 then
+            serverOdds = math.max(1, serverOdds - 1)
+        else
+            serverOdds = serverOdds * 0.9999
+        end
+    end
+
+    local upToL = math.log10(math.max(1, serverOdds))
     local raw = {
-        on = on,
-        oddsOn = oddsOn,
-        rarityOn = rarityIdx >= 1,
-        rarityUpTo = math.clamp(rarityIdx, 1, #RARITY_NAMES),
-        upToL = oddsLimit and math.log10(math.max(10, oddsLimit)) or 8,
+        on = on == true,
+        oddsOn = oddsOn == true,
+        rarityOn = rarityOn,
+        rarityUpTo = rarityIdx,
+        upToL = upToL,
     }
     if Sell and Sell.clean then
         local ok, cleanTbl = pcall(Sell.clean, raw)
@@ -1241,6 +1332,8 @@ local function syncGameAutoSell(on, rarityIdx, oddsOn, oddsLimit)
             raw = cleanTbl
         end
     end
+    local sig = string.format("%s|%s|%s|%d|%.6f", tostring(raw.on), tostring(raw.oddsOn), tostring(raw.rarityOn), tonumber(raw.rarityUpTo) or 0, tonumber(raw.upToL) or 0)
+    STATE.lastSyncedSellSig = sig
     return invokeRemote("AutoSell", raw)
 end
 
@@ -1249,8 +1342,28 @@ end
 --//===========================================================================//
 local FpsOriginals = {}
 local PrefsOriginals = nil
+local fpsMaintConns = {}
 
-local function fpsSet(obj, prop, val)
+local function clearFpsWatchers()
+    for i = #fpsMaintConns, 1, -1 do
+        local c = fpsMaintConns[i]
+        fpsMaintConns[i] = nil
+        pcall(function()
+            if c and c.Disconnect then
+                c:Disconnect()
+            end
+        end)
+    end
+end
+
+local function fpsTrackConn(conn)
+    if conn then
+        table.insert(fpsMaintConns, conn)
+    end
+    return conn
+end
+
+local function fpsSet(obj, prop, val, watchProp)
     if not obj then
         return
     end
@@ -1271,18 +1384,59 @@ local function fpsSet(obj, prop, val)
     pcall(function()
         obj[prop] = val
     end)
+    if watchProp then
+        local lockKey = "__watch_" .. prop
+        if not entry[lockKey] then
+            entry[lockKey] = true
+            local okSig, sig = pcall(function()
+                return obj:GetPropertyChangedSignal(prop)
+            end)
+            if okSig and sig then
+                fpsTrackConn(sig:Connect(function()
+                    if STATE.fpsBoostActive and FpsOriginals[obj] and obj[prop] ~= val then
+                        pcall(function()
+                            obj[prop] = val
+                        end)
+                    end
+                end))
+            end
+        end
+    end
 end
 
-local function fpsHide(obj)
+local function fpsSetHidden(obj, prop, val)
+    if not obj or not gethiddenproperty or not sethiddenproperty then
+        return
+    end
+    local entry = FpsOriginals[obj]
+    if not entry then
+        entry = {}
+        FpsOriginals[obj] = entry
+    end
+    local hKey = "__hidden_" .. prop
+    if entry[hKey] == nil then
+        local ok, orig = pcall(gethiddenproperty, obj, prop)
+        if not ok then
+            return
+        end
+        entry[hKey] = orig
+    end
+    pcall(sethiddenproperty, obj, prop, val)
+end
+
+local function fpsHide(obj, watchProp)
     if not obj then
         return
     end
     if obj:IsA("LayerCollector") then
-        fpsSet(obj, "Enabled", false)
+        fpsSet(obj, "Enabled", false, watchProp)
     elseif obj:IsA("GuiObject") then
-        fpsSet(obj, "Visible", false)
-    elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") or obj:IsA("PostEffect") or obj:IsA("Light") then
-        fpsSet(obj, "Enabled", false)
+        fpsSet(obj, "Visible", false, watchProp)
+    elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") or obj:IsA("Fire") or obj:IsA("Smoke") or obj:IsA("Sparkles") or obj:IsA("Explosion") or obj:IsA("PostEffect") or obj:IsA("Light") or obj:IsA("Highlight") then
+        fpsSet(obj, "Enabled", false, watchProp)
+        if obj:IsA("ParticleEmitter") then
+            fpsSet(obj, "Rate", 0)
+        end
     elseif obj:IsA("Decal") or obj:IsA("Texture") then
         fpsSet(obj, "Transparency", 1)
     end
@@ -1290,18 +1444,23 @@ end
 
 local function restoreAllFps()
     restoreIdentity()
+    clearFpsWatchers()
     for obj, props in pairs(FpsOriginals) do
-        if typeof(obj) == "Instance" and obj.Parent ~= nil then
+        local isLive = (typeof(obj) ~= "Instance") or (obj.Parent ~= nil)
+        if isLive then
             for prop, origVal in pairs(props) do
-                pcall(function()
-                    obj[prop] = origVal
-                end)
-            end
-        elseif typeof(obj) ~= "Instance" then
-            for prop, origVal in pairs(props) do
-                pcall(function()
-                    obj[prop] = origVal
-                end)
+                if type(prop) == "string" and not prop:find("^__watch_") then
+                    if prop:find("^__hidden_") then
+                        local realProp = prop:sub(10)
+                        if sethiddenproperty then
+                            pcall(sethiddenproperty, obj, realProp, origVal)
+                        end
+                    else
+                        pcall(function()
+                            obj[prop] = origVal
+                        end)
+                    end
+                end
             end
         end
     end
@@ -1322,7 +1481,47 @@ local FPS_TARGET_OPTIONS = {
     "Low Graphics Prefs",
     "Lighting PostFX",
     "Terrain & Render Quality",
+    "Universal Anti-Lag (3D, VFX & Mesh)",
+    "Mute Game Audio",
 }
+
+local function applyAntiLagObject(inst, opts)
+    if not inst or not STATE.fpsBoostActive then
+        return
+    end
+    if opts.lighting then
+        if inst:IsA("PostEffect") then
+            fpsHide(inst, true)
+        elseif inst:IsA("Atmosphere") then
+            fpsSet(inst, "Density", 0)
+            fpsSet(inst, "Haze", 0)
+            fpsSet(inst, "Glare", 0)
+            fpsSet(inst, "Offset", 0)
+        elseif inst:IsA("Sky") then
+            fpsSet(inst, "CelestialBodiesShown", false)
+            fpsSet(inst, "StarCount", 0)
+        end
+    end
+    if opts.world then
+        if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam") or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("Explosion") or inst:IsA("Light") then
+            fpsHide(inst, true)
+        elseif inst:IsA("Highlight") and not tostring(inst.Name):find("Perfectus") then
+            fpsHide(inst, true)
+        elseif inst:IsA("Decal") or inst:IsA("Texture") then
+            fpsHide(inst)
+        elseif inst:IsA("Model") then
+            fpsSet(inst, "LevelOfDetail", Enum.ModelLevelOfDetail.StreamingMesh)
+        elseif inst:IsA("BasePart") then
+            fpsSet(inst, "CastShadow", false)
+            fpsSet(inst, "Material", Enum.Material.SmoothPlastic)
+        end
+    end
+    if opts.audio then
+        if inst:IsA("Sound") or inst:IsA("SoundGroup") then
+            fpsSet(inst, "Volume", 0, true)
+        end
+    end
+end
 
 local function applyFpsBoost(enabled, selectedTargets)
     restoreIdentity()
@@ -1332,6 +1531,7 @@ local function applyFpsBoost(enabled, selectedTargets)
         return
     end
 
+    -- Never touch setfpscap(): preserve user's configured Roblox FPS cap (e.g. 144 FPS).
     local targets = {}
     for _, name in ipairs(selectedMultiValues(selectedTargets)) do
         targets[name] = true
@@ -1340,42 +1540,72 @@ local function applyFpsBoost(enabled, selectedTargets)
     local scene = pg and pg:FindFirstChild("Scene")
     local stage = scene and scene:FindFirstChild("Stage")
 
-    if targets["Scene Ground & Decor"] and stage then
-        local ground = stage:FindFirstChild("Ground")
-        if ground then
-            fpsHide(ground)
+    local function applyUiTargets()
+        if not STATE.fpsBoostActive then
+            return
         end
-        if scene and scene:FindFirstChild("SoulStorm") then
-            fpsHide(scene.SoulStorm)
+        if targets["Scene Ground & Decor"] then
+            if stage then
+                for _, name in ipairs({ "Ground", "Things", "Back" }) do
+                    local obj = stage:FindFirstChild(name)
+                    if obj then
+                        fpsHide(obj, true)
+                    end
+                end
+            end
+            if scene then
+                for _, name in ipairs({ "SoulStorm", "SoulStormFigures" }) do
+                    local obj = scene:FindFirstChild(name)
+                    if obj then
+                        fpsHide(obj, true)
+                    end
+                end
+            end
+            if pg and pg:FindFirstChild("SoulStorm") then
+                fpsHide(pg.SoulStorm, true)
+            end
         end
-        if scene and scene:FindFirstChild("SoulStormFigures") then
-            fpsHide(scene.SoulStormFigures)
-        end
-    end
 
-    if targets["Battle VFX & Coins"] and pg then
-        for _, name in ipairs({ "Flight", "Rift", "CrateOpen" }) do
-            local gui = pg:FindFirstChild(name)
-            if gui then
-                fpsHide(gui)
+        if targets["Battle VFX & Coins"] and pg then
+            for _, name in ipairs({ "Flight", "Rift", "CrateOpen", "Clouds", "FuseAll" }) do
+                local gui = pg:FindFirstChild(name)
+                if gui then
+                    fpsHide(gui, true)
+                end
+            end
+        end
+
+        if targets["Damage Numbers & Overlay"] and stage then
+            local overlay = stage:FindFirstChild("Overlay")
+            if overlay then
+                fpsHide(overlay, true)
+            end
+        end
+
+        if targets["Roll & Reveal FX"] and pg then
+            for _, name in ipairs({ "Reveal", "RollDim" }) do
+                local gui = pg:FindFirstChild(name)
+                if gui then
+                    fpsHide(gui, true)
+                end
             end
         end
     end
 
-    if targets["Damage Numbers & Overlay"] and stage then
-        local overlay = stage:FindFirstChild("Overlay")
-        if overlay then
-            fpsHide(overlay)
-        end
-    end
-
-    if targets["Roll & Reveal FX"] and pg then
-        for _, name in ipairs({ "Reveal", "RollDim" }) do
-            local gui = pg:FindFirstChild(name)
-            if gui then
-                fpsHide(gui)
+    applyUiTargets()
+    if pg then
+        fpsTrackConn(pg.ChildAdded:Connect(function()
+            if STATE.fpsBoostActive then
+                task.defer(applyUiTargets)
             end
-        end
+        end))
+    end
+    if stage then
+        fpsTrackConn(stage.ChildAdded:Connect(function()
+            if STATE.fpsBoostActive then
+                task.defer(applyUiTargets)
+            end
+        end))
     end
 
     if targets["Low Graphics Prefs"] and GameMod.Prefs and GameMod.Prefs.get and GameMod.Prefs.set then
@@ -1392,17 +1622,25 @@ local function applyFpsBoost(enabled, selectedTargets)
         end
     end
 
-    if targets["Lighting PostFX"] then
-        fpsSet(Lighting, "GlobalShadows", false)
-        for _, ch in ipairs(Lighting:GetChildren()) do
-            if ch:IsA("PostEffect") or ch:IsA("Atmosphere") then
-                if ch:IsA("PostEffect") then
-                    fpsHide(ch)
-                elseif ch:IsA("Atmosphere") then
-                    fpsSet(ch, "Density", 0)
-                end
-            end
+    local antiLagOpts = {
+        lighting = targets["Lighting PostFX"] == true,
+        world = targets["Universal Anti-Lag (3D, VFX & Mesh)"] == true,
+        audio = targets["Mute Game Audio"] == true,
+    }
+
+    if antiLagOpts.lighting then
+        fpsSet(Lighting, "GlobalShadows", false, true)
+        fpsSet(Lighting, "ShadowSoftness", 0)
+        fpsSet(Lighting, "EnvironmentDiffuseScale", 0)
+        fpsSet(Lighting, "EnvironmentSpecularScale", 0)
+        fpsSet(Lighting, "FogEnd", 9e9)
+        fpsSet(Lighting, "FogStart", 9e9)
+        for _, ch in ipairs(Lighting:GetDescendants()) do
+            applyAntiLagObject(ch, antiLagOpts)
         end
+        fpsTrackConn(Lighting.DescendantAdded:Connect(function(ch)
+            applyAntiLagObject(ch, antiLagOpts)
+        end))
     end
 
     if targets["Terrain & Render Quality"] then
@@ -1411,11 +1649,37 @@ local function applyFpsBoost(enabled, selectedTargets)
             fpsSet(terrain, "WaterWaveSize", 0)
             fpsSet(terrain, "WaterWaveSpeed", 0)
             fpsSet(terrain, "WaterReflectance", 0)
+            fpsSet(terrain, "WaterTransparency", 0)
+            fpsSetHidden(terrain, "Decoration", false)
         end
+        fpsSet(workspace, "GlobalWind", Vector3.zero)
         pcall(function()
             local renderSettings = settings().Rendering
-            fpsSet(renderSettings, "QualityLevel", Enum.QualityLevel.Level01)
+            fpsSet(renderSettings, "QualityLevel", Enum.QualityLevel.Level01, true)
         end)
+    end
+
+    if antiLagOpts.world then
+        for _, d in ipairs(workspace:GetDescendants()) do
+            applyAntiLagObject(d, antiLagOpts)
+        end
+        fpsTrackConn(workspace.DescendantAdded:Connect(function(d)
+            applyAntiLagObject(d, antiLagOpts)
+        end))
+    end
+
+    if antiLagOpts.audio then
+        local ss = game:GetService("SoundService")
+        for _, container in ipairs({ ss, workspace, pg }) do
+            if container then
+                for _, d in ipairs(container:GetDescendants()) do
+                    applyAntiLagObject(d, antiLagOpts)
+                end
+                fpsTrackConn(container.DescendantAdded:Connect(function(d)
+                    applyAntiLagObject(d, antiLagOpts)
+                end))
+            end
+        end
     end
 end
 
@@ -1439,16 +1703,25 @@ local function setScreenOverlay(mode)
         return
     end
 
-    if not ScreenOverlayGui then
+    if STATE.bumpHubDisplayOrder then
+        pcall(STATE.bumpHubDisplayOrder)
+    end
+
+    if not ScreenOverlayGui or not ScreenOverlayGui.Parent then
         local sg = Instance.new("ScreenGui")
         sg.Name = "PerfectusScreenSaver"
         sg.ResetOnSpawn = false
         sg.IgnoreGuiInset = true
-        sg.DisplayOrder = 999900
-        local parentTarget = pcall(function()
-            return CoreGui.Name
-        end) and CoreGui or PlayerGui
-        sg.Parent = parentTarget
+        -- Sit in PlayerGui above all game UIs (max ~200), below Hub UI (>= 50000) & Floating Toggle (9999999).
+        if PlayerGui then
+            sg.DisplayOrder = 5000
+            sg.Parent = PlayerGui
+        else
+            sg.DisplayOrder = -10
+            pcall(function()
+                sg.Parent = CoreGui
+            end)
+        end
         local frame = Instance.new("Frame")
         frame.Size = UDim2.fromScale(1, 1)
         frame.BorderSizePixel = 0
@@ -1907,20 +2180,37 @@ local SaveManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/p
 local InterfaceManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/perfectusmim1/Pluent/main/Addons/InterfaceManager.lua"))()
 Options = Fluent.Options
 
+do
+    local origFluentNotify = Fluent and Fluent.Notify
+    if type(origFluentNotify) == "function" then
+        Fluent.Notify = function(selfLib, tbl, ...)
+            restoreIdentity()
+            return origFluentNotify(selfLib, tbl, ...)
+        end
+    end
+end
+
 local function registerNewPluentGuis(strictBoot)
     restoreIdentity()
     for _, container in ipairs(snapshotGuiContainers()) do
         for _, ch in ipairs(container:GetChildren()) do
-            if not prePluentGuis[ch] and not trackedPluentGuis[ch] and ch:IsA("ScreenGui") then
-                if not ch.Name:find("^Perfectus") then
+            if not prePluentGuis[ch] and ch:IsA("ScreenGui") and not ch.Name:find("^Perfectus") then
+                if not trackedPluentGuis[ch] then
                     if strictBoot or ch.Name == "ScreenGui" or ch.Name:find("Fluent") or ch.Name:find("Pluent") then
                         trackedPluentGuis[ch] = true
                         Maid:AddInstance(ch)
                     end
                 end
+                if trackedPluentGuis[ch] then
+                    ch.DisplayOrder = math.max(tonumber(ch.DisplayOrder) or 0, 50000)
+                end
             end
         end
     end
+end
+
+STATE.bumpHubDisplayOrder = function()
+    registerNewPluentGuis(false)
 end
 
 local function safeNotify(tbl)
@@ -1945,11 +2235,12 @@ local function safeSetOption(opt, val)
     end
 end
 
+local initVp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
 local Window = Fluent:CreateWindow({
     Title = "Roll Your Heroes",
     SubTitle = "Perfectus Hub",
     TabWidth = 150,
-    Size = UDim2.fromOffset(600, 460),
+    Size = UDim2.fromOffset(math.min(600, math.max(360, initVp.X - 24)), math.min(460, math.max(320, initVp.Y - 40))),
     Acrylic = true,
     Theme = "Dark",
     MinimizeKey = Enum.KeyCode.RightShift,
@@ -1982,8 +2273,11 @@ local Tabs = {
     Settings = Window:AddTab({ Title = "Settings", Icon = "settings" }),
 }
 
+local USER_SAVE_FOLDER = "Perfectus/RollYourHeroes_" .. tostring(LocalPlayer.UserId)
+
 local function readAutosaveValues()
-    local raw = safeReadFile("Perfectus/RollYourHeroes/settings/autosave.json")
+    local raw = safeReadFile(USER_SAVE_FOLDER .. "/settings/autosave.json")
+        or safeReadFile("Perfectus/RollYourHeroes/settings/autosave.json")
     if not raw then
         return nil
     end
@@ -2172,69 +2466,81 @@ Tabs.Rolling:AddToggle("AutoRollToggle", {
     end,
 })
 
-local SmartSellSec = Tabs.Rolling:AddSection("Auto Sell")
+Tabs.Rolling:AddSection("Auto Sell")
+
+local SellStatusPara = Tabs.Rolling:AddParagraph({
+    Title = "Keep Limit",
+    Content = "Calculating...",
+})
+
+local function syncAutoSellFromOptions()
+    local sellOn = (Options.SmartAutoSellToggle and Options.SmartAutoSellToggle.Value) == true
+    local mode = (Options.SellCutoffModeSelect and Options.SellCutoffModeSelect.Value) or "Manual Input"
+    local raritySel = (Options.AutoSellMaxRarity and Options.AutoSellMaxRarity.Value) or "Rare"
+    local oddsOn = (Options.SmartOddsCutoffToggle and Options.SmartOddsCutoffToggle.Value) == true
+    local manualOdds = parseNumber(Options.MinOddsKeepInput and Options.MinOddsKeepInput.Value, 1000)
+    local activeOdds, oddsLabel = getAutoSellCutoffStats(mode, manualOdds)
+    safeSetDesc(SellStatusPara, string.format(
+        "Keep >= %s  |  Max Rarity: %s%s",
+        oddsLabel,
+        raritySel,
+        (mode ~= "Manual Input" and raritySel ~= "Any (Chance Only)" and raritySel ~= "Any (By Odds Only)") and " (pick Any to sell Epic+ too)" or ""
+    ))
+    task.spawn(function()
+        restoreIdentity()
+        syncGameAutoSell(sellOn, raritySel, oddsOn, activeOdds, mode)
+    end)
+end
 
 Tabs.Rolling:AddToggle("SmartAutoSellToggle", {
     Title = "Smart Auto Sell",
     Default = false,
-    Callback = function(Value)
+    Callback = function()
         restoreIdentity()
-        local rarityName = (Options.AutoSellMaxRarity and Options.AutoSellMaxRarity.Value) or "Rare"
-        local rarityIdx = RARITY_INDEX[rarityName] or 3
-        local oddsOn = (Options.SmartOddsCutoffToggle and Options.SmartOddsCutoffToggle.Value) == true
-        local oddsLimit = parseNumber(Options.MinOddsKeepInput and Options.MinOddsKeepInput.Value, 1000)
-        task.spawn(function()
-            restoreIdentity()
-            syncGameAutoSell(Value, rarityIdx, oddsOn, oddsLimit)
-        end)
+        syncAutoSellFromOptions()
+    end,
+})
+
+Tabs.Rolling:AddDropdown("SellCutoffModeSelect", {
+    Title = "Keep Rule",
+    Values = { "Manual Input", "Auto: Strongest Hero", "Auto: Weakest Team Slot" },
+    Multi = false,
+    Default = "Manual Input",
+    Callback = function()
+        restoreIdentity()
+        syncAutoSellFromOptions()
     end,
 })
 
 Tabs.Rolling:AddDropdown("AutoSellMaxRarity", {
     Title = "Max Rarity to Sell",
-    Values = RARITY_NAMES,
+    Values = AUTO_SELL_RARITY_VALUES,
     Multi = false,
     Default = "Rare",
     Callback = function()
         restoreIdentity()
-        if Options.SmartAutoSellToggle and Options.SmartAutoSellToggle.Value then
-            local rarityIdx = RARITY_INDEX[Options.AutoSellMaxRarity.Value] or 3
-            local oddsOn = (Options.SmartOddsCutoffToggle and Options.SmartOddsCutoffToggle.Value) == true
-            local oddsLimit = parseNumber(Options.MinOddsKeepInput and Options.MinOddsKeepInput.Value, 1000)
-            task.spawn(function()
-                restoreIdentity()
-                syncGameAutoSell(true, rarityIdx, oddsOn, oddsLimit)
-            end)
-        end
+        syncAutoSellFromOptions()
     end,
 })
 
 Tabs.Rolling:AddToggle("SmartOddsCutoffToggle", {
-    Title = "Keep High Odds",
+    Title = "Keep High Chance",
     Default = true,
     Callback = function()
         restoreIdentity()
+        syncAutoSellFromOptions()
     end,
 })
 
 Tabs.Rolling:AddInput("MinOddsKeepInput", {
-    Title = "Min Keep Odds (1 in X)",
+    Title = "Min Keep Chance (1 in X)",
     Default = "1k",
     Numeric = false,
     Finished = true,
     Placeholder = "e.g. 1k, 100k, 1.5m, 10aa",
     Callback = function()
         restoreIdentity()
-        if Options.SmartAutoSellToggle and Options.SmartAutoSellToggle.Value then
-            local rarityName = (Options.AutoSellMaxRarity and Options.AutoSellMaxRarity.Value) or "Rare"
-            local rarityIdx = RARITY_INDEX[rarityName] or 3
-            local oddsOn = (Options.SmartOddsCutoffToggle and Options.SmartOddsCutoffToggle.Value) == true
-            local oddsLimit = parseNumber(Options.MinOddsKeepInput and Options.MinOddsKeepInput.Value, 1000)
-            task.spawn(function()
-                restoreIdentity()
-                syncGameAutoSell(true, rarityIdx, oddsOn, oddsLimit)
-            end)
-        end
+        syncAutoSellFromOptions()
     end,
 })
 
@@ -2254,27 +2560,13 @@ Tabs.Rolling:AddToggle("KeepModifiersToggle", {
     end,
 })
 
-local FuseDiceSec = Tabs.Rolling:AddSection("Fuse, Dice & Banners")
+Tabs.Rolling:AddSection("Fuse, Dice & Banners")
 
 Tabs.Rolling:AddToggle("AutoFuseToggle", {
     Title = "Auto Fuse Heroes",
     Default = false,
     Callback = function()
         restoreIdentity()
-    end,
-})
-
-Tabs.Rolling:AddButton({
-    Title = "Fuse All Now",
-    Callback = function()
-        restoreIdentity()
-        task.spawn(function()
-            restoreIdentity()
-            if GameMod.Roller and GameMod.Roller.fuseAll then
-                pcall(GameMod.Roller.fuseAll)
-                safeNotify({ Title = "Fusion", Content = "Fused available heroes.", Duration = 3 })
-            end
-        end)
     end,
 })
 
@@ -2286,24 +2578,6 @@ Tabs.Rolling:AddToggle("AutoBuyDieToggle", {
     end,
 })
 
-Tabs.Rolling:AddButton({
-    Title = "Buy Next Die",
-    Callback = function()
-        restoreIdentity()
-        task.spawn(function()
-            restoreIdentity()
-            if GameMod.Roller and GameMod.Roller.buyDie then
-                local ok, res = pcall(GameMod.Roller.buyDie)
-                safeNotify({
-                    Title = "Dice Shop",
-                    Content = (ok and res) and "Purchased next Die!" or "Cannot afford or maxed.",
-                    Duration = 3,
-                })
-            end
-        end)
-    end,
-})
-
 Tabs.Rolling:AddToggle("CatchToastToggle", {
     Title = "Rare Drop Banners",
     Default = true,
@@ -2312,30 +2586,7 @@ Tabs.Rolling:AddToggle("CatchToastToggle", {
     end,
 })
 
-Tabs.Rolling:AddButton({
-    Title = "Preview Drop Banner",
-    Callback = function()
-        restoreIdentity()
-        local sample = { key = "shadowemperor", stars = 14, modifier = "Huge", level = 100 }
-        local cards = getCardsSafe()
-        local best = nil
-        local bestOdds = -1
-        for _, c in ipairs(cards) do
-            local ci = getCardInfo(c)
-            if ci and ci.odds > bestOdds then
-                bestOdds = ci.odds
-                best = c
-            end
-        end
-        local info = getCardInfo(best or sample)
-        if info then
-            pushCatchToast(info, false)
-        end
-    end,
-})
 
-local _unused1 = SmartSellSec
-local _unused2 = FuseDiceSec
 
 --//===========================================================================//
 --// TAB 2: COMBAT & MODES
@@ -2345,7 +2596,7 @@ local CombatStatusPara = Tabs.Combat:AddParagraph({
     Content = "Loading status...",
 })
 
-local PrestigeSec = Tabs.Combat:AddSection("Auto Prestige")
+Tabs.Combat:AddSection("Auto Prestige")
 
 Tabs.Combat:AddDropdown("AutoPrestigeMode", {
     Title = "Prestige Mode",
@@ -2418,7 +2669,7 @@ Tabs.Combat:AddButton({
 })
 
 local TowerLabels, TowerMap = getDynamicTowersList()
-local TowersSec = Tabs.Combat:AddSection("Endless Towers")
+Tabs.Combat:AddSection("Endless Towers")
 
 Tabs.Combat:AddDropdown("TargetTowerSelect", {
     Title = "Target Tower",
@@ -2472,7 +2723,7 @@ Tabs.Combat:AddButton({
     end,
 })
 
-local SoulRunSec = Tabs.Combat:AddSection("Soulstone Trials")
+Tabs.Combat:AddSection("Soulstone Trials")
 
 Tabs.Combat:AddToggle("AutoSoulRunToggle", {
     Title = "Auto Soul Run",
@@ -2493,11 +2744,19 @@ Tabs.Combat:AddDropdown("StoneAutoSlotMode", {
 })
 
 Tabs.Combat:AddSlider("SoulRunSafetyMargin", {
-    Title = "Safe Extract Time (s)",
-    Default = 5,
+    Title = "Take Loot At Seconds Left",
+    Default = 3,
     Min = 2,
     Max = 15,
     Rounding = 0,
+    Callback = function()
+        restoreIdentity()
+    end,
+})
+
+Tabs.Combat:AddToggle("AutoCloseSoulResultsToggle", {
+    Title = "Auto Close Trial Results",
+    Default = true,
     Callback = function()
         restoreIdentity()
     end,
@@ -2511,18 +2770,16 @@ Tabs.Combat:AddToggle("SoulStormMonitorToggle", {
     end,
 })
 
-local _unused3 = PrestigeSec
-local _unused4 = TowersSec
-local _unused5 = SoulRunSec
+
 
 --//===========================================================================//
 --// TAB 3: HEROES & GROWTH
 --//===========================================================================//
-local TeamGrowthSec = Tabs.Heroes:AddSection("Team & Leveling")
+Tabs.Heroes:AddSection("Team & Leveling")
 
 Tabs.Heroes:AddDropdown("EquipBestBySelect", {
     Title = "Best Hero By",
-    Values = { "Highest DPS", "Highest Odds" },
+    Values = { "Highest DPS", "Best Chance" },
     Multi = false,
     Default = "Highest DPS",
     Callback = function()
@@ -2556,7 +2813,7 @@ Tabs.Heroes:AddToggle("AutoAbilitiesToggle", {
 
 local UpgradeLabels, UpgradeMap = getDynamicUpgradesList()
 local SoulsLabels, SoulsMap = getDynamicSoulsList()
-local UpgradesTreeSec = Tabs.Heroes:AddSection("Upgrades & Souls Tree")
+Tabs.Heroes:AddSection("Upgrades & Souls Tree")
 
 Tabs.Heroes:AddDropdown("TargetUpgradesMulti", {
     Title = "Select Upgrades",
@@ -2595,7 +2852,7 @@ Tabs.Heroes:AddToggle("AutoBuySoulsToggle", {
 })
 
 local PotionLabels, PotionMap = getDynamicPotionsList()
-local PotionSec = Tabs.Heroes:AddSection("Potions")
+Tabs.Heroes:AddSection("Potions")
 
 Tabs.Heroes:AddDropdown("TargetPotionsMulti", {
     Title = "Select Potions",
@@ -2618,13 +2875,18 @@ Tabs.Heroes:AddToggle("AutoPotionsToggle", {
 local GradeNames = getDynamicGradesList()
 local TraitLabels, TraitMap = getDynamicTraitsList()
 local InitialHeroOpts, HeroOptionMap = getHeroPickerOptions()
-local RerollSec = Tabs.Heroes:AddSection("Grades & Traits")
+Tabs.Heroes:AddSection("Grades & Traits")
+
+local RerollStatusPara = Tabs.Heroes:AddParagraph({
+    Title = "Grade & Trait Status",
+    Content = "Scanning equipped heroes...",
+})
 
 local TargetHeroDropdown = Tabs.Heroes:AddDropdown("RerollTargetHeroSelect", {
     Title = "Target Hero",
     Values = InitialHeroOpts,
     Multi = false,
-    Default = InitialHeroOpts[1] or "Team Leader",
+    Default = "All Equipped Heroes",
     Callback = function()
         restoreIdentity()
     end,
@@ -2679,15 +2941,12 @@ Tabs.Heroes:AddToggle("AutoRollTraitToggle", {
     end,
 })
 
-local _unused6 = TeamGrowthSec
-local _unused7 = UpgradesTreeSec
-local _unused8 = PotionSec
-local _unused9 = RerollSec
+
 
 --//===========================================================================//
 --// TAB 4: GEAR & TRADE
 --//===========================================================================//
-local ExpSec = Tabs.Gear:AddSection("Expeditions")
+Tabs.Gear:AddSection("Expeditions")
 
 Tabs.Gear:AddToggle("AutoCollectExpToggle", {
     Title = "Auto Collect Expeditions",
@@ -2744,7 +3003,7 @@ for _, cur in ipairs(TRADER_CURRENCIES) do
     TraderCurrencyAliasMap[cur.label] = cur.label
 end
 
-local TraderSec = Tabs.Gear:AddSection("Goblin Trader")
+Tabs.Gear:AddSection("Goblin Trader")
 
 Tabs.Gear:AddDropdown("TraderWaresMulti", {
     Title = "Items to Buy",
@@ -2782,7 +3041,7 @@ Tabs.Gear:AddToggle("AutoBuyTraderToggle", {
 })
 
 local CrateLabels, CrateMap = getDynamicCratesList()
-local CrateSec = Tabs.Gear:AddSection("Crates & Gear")
+Tabs.Gear:AddSection("Crates & Gear")
 
 Tabs.Gear:AddDropdown("TargetCratesMulti", {
     Title = "Select Crates",
@@ -2826,7 +3085,25 @@ Tabs.Gear:AddToggle("AutoForgeTrinketToggle", {
     end,
 })
 
-local ScrapSec = Tabs.Gear:AddSection("Scrap Gear & Stones")
+Tabs.Gear:AddDropdown("ForgeModeSelect", {
+    Title = "Forge Mode",
+    Values = { "100% Safe", "Spend Any Shards" },
+    Multi = false,
+    Default = "100% Safe",
+    Callback = function()
+        restoreIdentity()
+    end,
+})
+
+Tabs.Gear:AddToggle("AutoScrapTrinketsToggle", {
+    Title = "Auto Scrap Duplicate Trinkets",
+    Default = false,
+    Callback = function()
+        restoreIdentity()
+    end,
+})
+
+Tabs.Gear:AddSection("Scrap Gear & Stones")
 
 Tabs.Gear:AddButton({
     Title = "Scrap Soulstones",
@@ -2854,10 +3131,7 @@ Tabs.Gear:AddButton({
     end,
 })
 
-local _unused10 = ExpSec
-local _unused11 = TraderSec
-local _unused12 = CrateSec
-local _unused13 = ScrapSec
+
 
 --//===========================================================================//
 --// TAB 5: REWARDS & CODES
@@ -2879,7 +3153,7 @@ local function runClaimAllRewards(scope)
         local elapsed = os.clock() - (pt.startedAt or os.clock())
         local maxIdx = (SharedMod.Playtime.REWARDS and #SharedMod.Playtime.REWARDS) or 12
         for i = 1, maxIdx do
-            if not taken[i] then
+            if not (taken[i] or taken[tostring(i)]) then
                 local okR, isReady = pcall(SharedMod.Playtime.ready, i, elapsed)
                 if okR and isReady then
                     local ok, res = invokeRemote("ClaimPlaytime", i)
@@ -3043,7 +3317,7 @@ Tabs.Rewards:AddButton({
 })
 
 local CodesList = scanDiscoveredPromoCodes()
-local CodesSec = Tabs.Rewards:AddSection("Codes")
+Tabs.Rewards:AddSection("Codes")
 
 Tabs.Rewards:AddParagraph({
     Title = "Available Codes",
@@ -3103,7 +3377,7 @@ Tabs.Rewards:AddButton({
     end,
 })
 
-local _unused14 = CodesSec
+
 
 --//===========================================================================//
 --// TAB 6: WEBHOOK
@@ -3136,7 +3410,7 @@ Tabs.Webhook:AddDropdown("WebhookMinRarity", {
 })
 
 Tabs.Webhook:AddInput("WebhookMinOddsInput", {
-    Title = "Min Odds (1 in X)",
+    Title = "Min Chance (1 in X)",
     Default = "10k",
     Numeric = false,
     Finished = true,
@@ -3204,7 +3478,7 @@ Tabs.Webhook:AddButton({
 --//===========================================================================//
 --// TAB 7: SAFETY & PERF
 --//===========================================================================//
-local SafetySec = Tabs.Safety:AddSection("Session & Rejoin")
+Tabs.Safety:AddSection("Session & Rejoin")
 
 Tabs.Safety:AddToggle("AntiAfkToggle", {
     Title = "Anti-AFK",
@@ -3299,7 +3573,7 @@ Tabs.Safety:AddButton({
     end,
 })
 
-local PerfSec = Tabs.Safety:AddSection("Performance")
+Tabs.Safety:AddSection("Performance")
 
 Tabs.Safety:AddDropdown("FpsTargetsMulti", {
     Title = "Boost Targets",
@@ -3313,6 +3587,7 @@ Tabs.Safety:AddDropdown("FpsTargetsMulti", {
         ["Low Graphics Prefs"] = true,
         ["Lighting PostFX"] = true,
         ["Terrain & Render Quality"] = true,
+        ["Universal Anti-Lag (3D, VFX & Mesh)"] = true,
     },
     Callback = function()
         restoreIdentity()
@@ -3363,8 +3638,7 @@ Tabs.Safety:AddToggle("BlackScreenToggle", {
     end,
 })
 
-local _unused15 = SafetySec
-local _unused16 = PerfSec
+
 
 --//===========================================================================//
 --// TAB 8: SETTINGS + FULL CLEANUP HOOK
@@ -3423,7 +3697,7 @@ SaveManager:SetLibrary(Fluent)
 SaveManager:IgnoreThemeSettings()
 SaveManager:SetIgnoreIndexes({})
 InterfaceManager:SetFolder("Perfectus")
-SaveManager:SetFolder("Perfectus/RollYourHeroes")
+SaveManager:SetFolder(USER_SAVE_FOLDER)
 InterfaceManager:BuildInterfaceSection(Tabs.Settings)
 SaveManager:BuildConfigSection(Tabs.Settings)
 
@@ -3525,7 +3799,7 @@ local function processRolledCards(rawResult, isFullInventorySync)
                                     fields = {
                                         { name = "Stars", value = tostring(info.stars), inline = true },
                                         { name = "DPS", value = tostring(info.dpsText or "0"), inline = true },
-                                        { name = "Odds", value = "1 in " .. formatNumberShort(info.odds), inline = true },
+                                        { name = "Chance", value = "1 in " .. formatNumberShort(info.odds), inline = true },
                                         { name = "Auto-Sold", value = card.sold and "Yes" or "No", inline = true },
                                     },
                                 }, figId)
@@ -3586,30 +3860,95 @@ task.spawn(function()
 end)
 
 -- Smart Sell + Auto Fuse + Auto Equip Best + Team Leveling + Abilities + Die Loop
+local function computeSellEvaluation(prog)
+    local mode = (Options.SellCutoffModeSelect and Options.SellCutoffModeSelect.Value) or "Manual Input"
+    local raritySel = (Options.AutoSellMaxRarity and Options.AutoSellMaxRarity.Value) or "Rare"
+    local oddsOn = (Options.SmartOddsCutoffToggle and Options.SmartOddsCutoffToggle.Value) == true
+    local manualOdds = parseNumber(Options.MinOddsKeepInput and Options.MinOddsKeepInput.Value, 1000)
+    local activeOdds, oddsLabel = getAutoSellCutoffStats(mode, manualOdds)
+    local rarityOn = (raritySel ~= "Any (Chance Only)" and raritySel ~= "Any (By Odds Only)")
+    local maxIdx = RARITY_INDEX[raritySel] or 3
+    return {
+        mode = mode,
+        raritySel = raritySel,
+        rarityOn = rarityOn,
+        maxIdx = maxIdx,
+        oddsOn = oddsOn,
+        activeOdds = activeOdds,
+        oddsLabel = oddsLabel,
+    }
+end
+
+local function refreshSellStatusPara(evalData)
+    local d = evalData or computeSellEvaluation(getProgressSafe())
+    safeSetDesc(SellStatusPara, string.format(
+        "Keep >= %s  |  Max Rarity: %s%s",
+        d.oddsLabel,
+        d.raritySel,
+        (d.mode ~= "Manual Input" and d.rarityOn) and " (pick Any to sell Epic+ too)" or ""
+    ))
+end
+
+local function isCloudsBusy()
+    if GameMod.Clouds and GameMod.Clouds.busy then
+        local ok, busy = pcall(GameMod.Clouds.busy)
+        return ok and busy == true
+    end
+    return false
+end
+
+local function isSoulRunActive()
+    if GameMod.SoulRunView and GameMod.SoulRunView.on then
+        local ok, on = pcall(GameMod.SoulRunView.on)
+        if ok and on == true then
+            return true
+        end
+    end
+    local hud = PlayerGui and PlayerGui:FindFirstChild("SoulRunHud")
+    return hud ~= nil and hud.Enabled == true
+end
+
 task.spawn(function()
     restoreIdentity()
     while STATE.running do
+        local prog = getProgressSafe()
+        local sellEval = computeSellEvaluation(prog)
+        refreshSellStatusPara(sellEval)
+
         if Options.SmartAutoSellToggle and Options.SmartAutoSellToggle.Value and not STATE.isSellingBusy then
             STATE.isSellingBusy = true
-            local maxIdx = RARITY_INDEX[(Options.AutoSellMaxRarity and Options.AutoSellMaxRarity.Value) or "Rare"] or 3
-            local oddsOn = (Options.SmartOddsCutoffToggle and Options.SmartOddsCutoffToggle.Value) == true
-            local minOdds = parseNumber(Options.MinOddsKeepInput and Options.MinOddsKeepInput.Value, 1000)
+            local serverOdds = math.max(1, tonumber(sellEval.activeOdds) or 1000)
+            if sellEval.mode == "Auto: Strongest Hero" or sellEval.mode == "Auto: Weakest Team Slot" then
+                serverOdds = (serverOdds < 1e15) and math.max(1, serverOdds - 1) or (serverOdds * 0.9999)
+            end
+            local desiredSig = string.format(
+                "true|%s|%s|%d|%.6f",
+                tostring(sellEval.oddsOn),
+                tostring(sellEval.rarityOn),
+                sellEval.rarityOn and sellEval.maxIdx or #RARITY_NAMES,
+                math.log10(math.max(1, serverOdds))
+            )
+            if STATE.lastSyncedSellSig ~= desiredSig then
+                syncGameAutoSell(true, sellEval.raritySel, sellEval.oddsOn, sellEval.activeOdds, sellEval.mode)
+            end
+
             local keepProtected = (Options.KeepProtectedHeroesToggle and Options.KeepProtectedHeroesToggle.Value) ~= false
             local keepMutated = (Options.KeepModifiersToggle and Options.KeepModifiersToggle.Value) ~= false
-            local prog = getProgressSafe()
             local eqSet = keepProtected and getEquippedHeroIdSet() or {}
             local awaySet = keepProtected and getAwayHeroIdSet(prog) or {}
             local toSell = {}
-            for _, c in ipairs(getCardsSafe()) do
-                if c.id and not eqSet[c.id] and not awaySet[c.id] and not (keepProtected and c.favourite) then
-                    local info = getCardInfo(c)
-                    if info then
-                        local modKeep = keepMutated and (info.modifier == "Huge" or info.modifier == "Titanic")
-                        if not modKeep then
-                            local hitRarity = info.rarityIdx <= maxIdx
-                            local hitOdds = oddsOn and (info.odds < minOdds)
-                            if hitRarity or hitOdds then
-                                table.insert(toSell, c.id)
+            if sellEval.rarityOn or sellEval.oddsOn then
+                for _, c in ipairs(getCardsSafe()) do
+                    if c.id and not eqSet[c.id] and not awaySet[c.id] and not (keepProtected and c.favourite) then
+                        local info = getCardInfo(c)
+                        if info then
+                            local modKeep = keepMutated and (info.modifier == "Huge" or info.modifier == "Titanic")
+                            if not modKeep then
+                                local okRarity = (not sellEval.rarityOn) or (info.rarityIdx <= sellEval.maxIdx)
+                                local okOdds = (not sellEval.oddsOn) or (info.odds < sellEval.activeOdds)
+                                if okRarity and okOdds then
+                                    table.insert(toSell, c.id)
+                                end
                             end
                         end
                     end
@@ -3627,12 +3966,14 @@ task.spawn(function()
             end
         end
 
-        if Options.AutoEquipBestToggle and Options.AutoEquipBestToggle.Value then
+        -- Never mutate fielded hero team while inside active Soulstone Trial / transition (prevents team reset / wave stutter)
+        if Options.AutoEquipBestToggle and Options.AutoEquipBestToggle.Value and (STATE.activeMode ~= "SoulRun") and not isCloudsBusy() then
             if GameMod.Roller and GameMod.Roller.equipBest then
                 if GameMod.Prefs and GameMod.Prefs.get and GameMod.Prefs.set then
                     local ok, p = pcall(GameMod.Prefs.get)
                     if ok and type(p) == "table" then
-                        local want = (Options.EquipBestBySelect and Options.EquipBestBySelect.Value == "Highest Odds") and "odds" or "dps"
+                        local wantVal = Options.EquipBestBySelect and Options.EquipBestBySelect.Value
+                        local want = (wantVal == "Best Chance" or wantVal == "Highest Odds") and "odds" or "dps"
                         if p.bestBy ~= want then
                             local clone = table.clone(p)
                             clone.bestBy = want
@@ -3660,14 +4001,12 @@ task.spawn(function()
         end
 
         if Options.AutoAbilitiesToggle and Options.AutoAbilitiesToggle.Value then
-            local prog = getProgressSafe()
             if prog and (prog.abilityScrolls or 0) > 0 and GameMod.Roller and GameMod.Roller.abilitiesTeam then
                 pcall(GameMod.Roller.abilitiesTeam)
             end
         end
 
         if Options.AutoBuyDieToggle and Options.AutoBuyDieToggle.Value then
-            local prog = getProgressSafe()
             if prog and SharedMod.Dice and SharedMod.Dice.next and SharedMod.Dice.owned then
                 local okO, ownedIdx = pcall(SharedMod.Dice.owned, prog.dice)
                 local okN, nextIdx, price = pcall(SharedMod.Dice.next, okO and ownedIdx or prog.dice, prog.unit or 0)
@@ -3679,7 +4018,7 @@ task.spawn(function()
             end
         end
 
-        task.wait(1.2)
+        task.wait(2.4)
     end
 end)
 
@@ -3757,17 +4096,74 @@ task.spawn(function()
     end
 end)
 
--- Combat Modes (Prestige + Endless Towers + Soulstone Trials)
+-- Combat Modes (Prestige + Endless Towers + Soulstone Trials with Clean Mutex)
+local function monitorAndTakeSoulRun(marginSec)
+    local runSeenAt = os.clock()
+    local takeSentAt = 0
+    while STATE.running and Options.AutoSoulRunToggle and Options.AutoSoulRunToggle.Value and isSoulRunActive() do
+        local hud = PlayerGui and PlayerGui:FindFirstChild("SoulRunHud")
+        local hudVisible = hud ~= nil and hud.Enabled == true
+        local strip = hud and hud:FindFirstChild("Strip")
+        local fuseLbl = strip and strip:FindFirstChild("FuseText", true)
+        local wonLbl = strip and strip:FindFirstChild("WonCount", true)
+        local takeBtn = strip and strip:FindFirstChild("Take")
+        local takeWords = takeBtn and takeBtn:FindFirstChild("Words", true)
+
+        local remSec = (hudVisible and fuseLbl and fuseLbl:IsA("TextLabel")) and tonumber((fuseLbl.Text or ""):match("([%d%.]+)")) or nil
+        local wonCount = wonLbl and wonLbl:IsA("TextLabel") and (tonumber(wonLbl.Text) or 0) or 0
+        local isLeaving = takeWords and takeWords:IsA("TextLabel") and ((takeWords.Text or ""):find("Leaving", 1, true) ~= nil)
+        local triggerAt = (wonCount > 0) and math.max(1.8, marginSec) or math.min(marginSec, 2.0)
+
+        if hudVisible and (os.clock() - runSeenAt) >= 1.5 and remSec ~= nil and remSec > 0.1 and remSec <= triggerAt and not isLeaving then
+            if (os.clock() - takeSentAt) >= 1.5 then
+                takeSentAt = os.clock()
+                pcall(function()
+                    LocalPlayer:SetAttribute("SoulRunDo", "take")
+                end)
+                task.delay(1.0, function()
+                    if STATE.running and isSoulRunActive() then
+                        fireRemote("SoulRunStop", "take")
+                    end
+                end)
+            end
+        end
+        task.wait(0.15)
+    end
+    local exitWait = os.clock() + 10
+    while STATE.running and os.clock() < exitWait and (isSoulRunActive() or isCloudsBusy()) do
+        task.wait(0.2)
+    end
+    if STATE.running and Options.AutoCloseSoulResultsToggle and Options.AutoCloseSoulResultsToggle.Value then
+        local resWait = os.clock() + 3.5
+        while STATE.running and os.clock() < resWait do
+            local resGui = PlayerGui and PlayerGui:FindFirstChild("SoulRunResults")
+            if resGui and resGui.Enabled then
+                task.wait(1.2)
+                pcall(function()
+                    LocalPlayer:SetAttribute("SoulRunDo", "close")
+                end)
+                if GameMod.SoulRunView and GameMod.SoulRunView.closeResults then
+                    pcall(GameMod.SoulRunView.closeResults)
+                end
+                break
+            end
+            task.wait(0.2)
+        end
+    end
+end
+
 task.spawn(function()
     restoreIdentity()
     while STATE.running do
         local prog = getProgressSafe()
         local climbKey = GameMod.Battle and GameMod.Battle.climb and GameMod.Battle.climb() or nil
-        local inSoulRun = PlayerGui and PlayerGui:FindFirstChild("SoulRunHud") and PlayerGui.SoulRunHud.Enabled
+        local inSoulRun = isSoulRunActive()
         if inSoulRun then
             STATE.activeMode = "SoulRun"
+            STATE.lastStageTime = os.clock()
         elseif climbKey then
             STATE.activeMode = "Tower"
+            STATE.lastStageTime = os.clock()
         else
             STATE.activeMode = "Normal"
         end
@@ -3780,68 +4176,112 @@ task.spawn(function()
             end
         end
 
-        -- 1. Auto Soulstone Trial (Highest priority when enabled)
+        -- 1. Auto Soulstone Trial (Mutual exclusion with Endless Tower + uses real SoulRunView.begin)
         if Options.AutoSoulRunToggle and Options.AutoSoulRunToggle.Value and prog and (prog.prestige or 0) >= 1 and not STATE.isSoulRunBusy then
+            if GameMod.TowerResults and GameMod.TowerResults.stopAuto then
+                pcall(GameMod.TowerResults.stopAuto)
+            end
+            local margin = (Options.SoulRunSafetyMargin and Options.SoulRunSafetyMargin.Value) or 5
+
             if inSoulRun then
-                -- Extract safely if run HUD active past margin or wait for wave clear
-                task.wait(0.5)
-            elseif climbKey == nil then
                 STATE.isSoulRunBusy = true
-                -- Optional stone auto-slot before entering
-                local slotMode = Options.StoneAutoSlotMode and Options.StoneAutoSlotMode.Value
-                if slotMode and slotMode ~= "None (Free Run)" and prog.stones and prog.stones.slots and not prog.stones.slots["1"] then
-                    local bestStoneId, bestScore = nil, -1
-                    for sid, stone in pairs(prog.stones.bag or {}) do
-                        local score = 0
-                        if slotMode == "Highest Tier" or slotMode == "Highest Tier Stone" then
-                            score = stone.tier or 0
-                        elseif slotMode == "Best Rarity" or slotMode == "Best Rarity Stone" then
-                            score = stone.rarity or 0
-                        else
-                            score = (stone.rarity or 0) * 100 + (stone.tier or 0)
-                        end
-                        if score > bestScore then
-                            bestScore = score
-                            bestStoneId = tostring(sid)
-                        end
-                    end
-                    if bestStoneId then
-                        invokeRemote("Stones", "put", bestStoneId, "1")
-                        task.wait(0.25)
-                    end
+                monitorAndTakeSoulRun(margin)
+                STATE.isSoulRunBusy = false
+            elseif climbKey ~= nil then
+                -- Leave active Tower cleanly before entering Soul Run so modes never fight
+                if GameMod.Battle and GameMod.Battle.leaveTower then
+                    pcall(GameMod.Battle.leaveTower)
+                end
+                task.wait(0.8)
+            else
+                local trGui = PlayerGui and PlayerGui:FindFirstChild("TowerResults")
+                if trGui and trGui.Enabled and GameMod.TowerResults and GameMod.TowerResults.close then
+                    pcall(GameMod.TowerResults.close, true)
+                    task.wait(0.6)
+                end
+                local srResGui = PlayerGui and PlayerGui:FindFirstChild("SoulRunResults")
+                if srResGui and srResGui.Enabled and GameMod.SoulRunView and GameMod.SoulRunView.closeResults then
+                    pcall(GameMod.SoulRunView.closeResults)
+                    task.wait(0.25)
                 end
 
-                local okStart, resStart = invokeRemote("SoulRunStart")
-                if okStart and type(resStart) == "table" and resStart.ok == true then
-                    task.wait(0.5)
-                    fireRemote("SoulRunGo")
-                    local runBegin = os.clock()
-                    local killEvery = 0.65
-                    local margin = (Options.SoulRunSafetyMargin and Options.SoulRunSafetyMargin.Value) or 5
-                    while STATE.running and Options.AutoSoulRunToggle and Options.AutoSoulRunToggle.Value do
-                        local hud = PlayerGui and PlayerGui:FindFirstChild("SoulRunHud")
-                        if not hud or not hud.Enabled then
-                            break
+                if not isCloudsBusy() then
+                    local bagFull = false
+                    if SharedMod.Equipment and SharedMod.Equipment.count and SharedMod.Equipment.BAG and prog.gear then
+                        local okCnt, cnt = pcall(SharedMod.Equipment.count, prog.gear)
+                        bagFull = okCnt and type(cnt) == "number" and cnt >= SharedMod.Equipment.BAG
+                    end
+
+                    if not bagFull then
+                        STATE.isSoulRunBusy = true
+                        local slotMode = Options.StoneAutoSlotMode and Options.StoneAutoSlotMode.Value
+                        if slotMode and slotMode ~= "None (Free Run)" and prog.stones and prog.stones.slots and not prog.stones.slots["1"] then
+                            local bestStoneId, bestScore = nil, -1
+                            for sid, stone in pairs(prog.stones.bag or {}) do
+                                local score = 0
+                                if slotMode == "Highest Tier" or slotMode == "Highest Tier Stone" then
+                                    score = stone.tier or 0
+                                elseif slotMode == "Best Rarity" or slotMode == "Best Rarity Stone" then
+                                    score = stone.rarity or 0
+                                else
+                                    score = (stone.rarity or 0) * 100 + (stone.tier or 0)
+                                end
+                                if score > bestScore then
+                                    bestScore = score
+                                    bestStoneId = tostring(sid)
+                                end
+                            end
+                            if bestStoneId then
+                                invokeRemote("Stones", "put", bestStoneId, "1")
+                                task.wait(0.25)
+                            end
                         end
-                        -- Guard safety timer using Soulstones.BASE.time (60s base; leave cleanly via "take" if approaching limit or stuck)
-                        local elapsed = os.clock() - runBegin
-                        if elapsed >= math.max(12, 55 - margin) then
-                            fireRemote("SoulRunStop", "take")
-                            task.wait(0.8)
-                            break
+
+                        -- Launch via game's SoulRunView.begin() so Spirit Marsh transition, SoulRunHud & real combat work cleanly
+                        if GameMod.SoulRunView and GameMod.SoulRunView.begin then
+                            pcall(function()
+                                GameMod.SoulRunView.begin()
+                            end)
+                        else
+                            pcall(function()
+                                LocalPlayer:SetAttribute("SoulRunDo", "start")
+                            end)
                         end
-                        fireRemote("SoulRunKill")
-                        task.wait(killEvery)
+
+                        local bootDeadline = os.clock() + 8.5
+                        while STATE.running and Options.AutoSoulRunToggle and Options.AutoSoulRunToggle.Value and os.clock() < bootDeadline do
+                            if isSoulRunActive() then
+                                break
+                            end
+                            task.wait(0.2)
+                        end
+
+                        if isSoulRunActive() then
+                            STATE.activeMode = "SoulRun"
+                            monitorAndTakeSoulRun(margin)
+                        else
+                            task.wait(2.5)
+                        end
+                        STATE.isSoulRunBusy = false
                     end
                 end
-                STATE.isSoulRunBusy = false
             end
-        -- 2. Auto Endless Tower (when SoulRun automation is OFF)
+        -- 2. Auto Endless Tower (ONLY when AutoSoulRunToggle is OFF; passes auto = false so hub retains control)
         elseif Options.AutoTowerToggle and Options.AutoTowerToggle.Value and prog and not inSoulRun then
             local wantKey = TowerMap[(Options.TargetTowerSelect and Options.TargetTowerSelect.Value) or ""] or "goblin"
-            if not climbKey then
-                local canEnter = true
-                if SharedMod.EndlessTower and SharedMod.EndlessTower.TOWERS then
+            if not climbKey and not isCloudsBusy() then
+                local trGui = PlayerGui and PlayerGui:FindFirstChild("TowerResults")
+                if trGui and trGui.Enabled and GameMod.TowerResults and GameMod.TowerResults.close then
+                    task.wait(0.75)
+                    pcall(GameMod.TowerResults.close, true)
+                    local waitOut = os.clock() + 5
+                    while STATE.running and os.clock() < waitOut and isCloudsBusy() do
+                        task.wait(0.2)
+                    end
+                end
+                local stillRoom = GameMod.TowerResults and GameMod.TowerResults.room and GameMod.TowerResults.room()
+                local canEnter = (stillRoom == nil)
+                if canEnter and SharedMod.EndlessTower and SharedMod.EndlessTower.TOWERS then
                     for _, t in ipairs(SharedMod.EndlessTower.TOWERS) do
                         if t.key == wantKey and (prog.best or 0) < (t.unlock or 0) then
                             canEnter = false
@@ -3849,14 +4289,15 @@ task.spawn(function()
                         end
                     end
                 end
-                if canEnter then
-                    invokeRemote("TowerStart", wantKey, true)
+                if canEnter and STATE.running and Options.AutoTowerToggle and Options.AutoTowerToggle.Value and not (Options.AutoSoulRunToggle and Options.AutoSoulRunToggle.Value) then
+                    invokeRemote("TowerStart", wantKey, false)
+                    task.wait(0.8)
                 end
             end
         end
 
         -- 3. Auto Prestige (only in Normal stage mode so we never disrupt Tower/SoulRun)
-        if Options.AutoPrestigeToggle and Options.AutoPrestigeToggle.Value and prog and STATE.activeMode == "Normal" and not STATE.isPrestigeBusy then
+        if Options.AutoPrestigeToggle and Options.AutoPrestigeToggle.Value and prog and STATE.activeMode == "Normal" and not isCloudsBusy() and not STATE.isPrestigeBusy then
             local mode = Options.AutoPrestigeMode and Options.AutoPrestigeMode.Value or "Off"
             local targetStage = parseNumber(Options.PrestigeTargetStageInput and Options.PrestigeTargetStageInput.Value, 350)
             local stuckWait = parseNumber(Options.PrestigeStuckWaitInput and Options.PrestigeStuckWaitInput.Value, 10)
@@ -3900,85 +4341,174 @@ task.spawn(function()
             end
         end
 
-        task.wait(1.0)
+        task.wait(0.8)
     end
 end)
 
--- Grades & Traits Auto Reroller Loop
+-- Grades & Traits Auto Reroller Loop (Optimistic Hit Cache + All Equipped Team Coverage)
+local function getEffectiveHeroField(hero, cacheTbl, fieldName)
+    local cached = hero and hero.id and cacheTbl[hero.id]
+    local liveVal = hero and hero[fieldName] or nil
+    if cached then
+        if liveVal == cached.val or (os.clock() - cached.at) > 2.5 then
+            cacheTbl[hero.id] = nil
+        else
+            return cached.val
+        end
+    end
+    return liveVal
+end
+
+local function resolveRerollTargets()
+    local pick = (Options.RerollTargetHeroSelect and Options.RerollTargetHeroSelect.Value) or "All Equipped Heroes"
+    local targets = {}
+    if pick == "Team Leader" then
+        local leader = getTeamSafe()[1]
+        if leader then
+            table.insert(targets, leader)
+        end
+    elseif pick == "All Equipped Heroes" or pick == "Entire Equipped Team" then
+        targets = getTeamSafe()
+    else
+        local tid = HeroOptionMap[pick]
+        if tid then
+            for _, c in ipairs(getCardsSafe()) do
+                if c.id == tid then
+                    table.insert(targets, c)
+                    break
+                end
+            end
+        end
+    end
+    return targets
+end
+
+local function summarizeRerollTargets(targets)
+    local wantedGrades = {}
+    for _, g in ipairs(selectedMultiValues(Options.WantedGradesMulti and Options.WantedGradesMulti.Value)) do
+        wantedGrades[g] = true
+    end
+    local wantedTraits = {}
+    for _, lbl in ipairs(selectedMultiValues(Options.WantedTraitsMulti and Options.WantedTraitsMulti.Value)) do
+        local key = TraitMap[lbl]
+        if key then
+            wantedTraits[key] = true
+        end
+    end
+    local gReady, gNext = 0, nil
+    local tReady, tNext = 0, nil
+    for _, h in ipairs(targets) do
+        local curG = getEffectiveHeroField(h, STATE.optimisticGrades, "grade")
+        if curG and wantedGrades[curG] then
+            gReady = gReady + 1
+        elseif not gNext then
+            local info = getCardInfo(h)
+            gNext = string.format("%s [%s]", (info and info.name) or humanizeKey(h.key), curG or "None")
+        end
+
+        local curT = getEffectiveHeroField(h, STATE.optimisticTraits, "trait")
+        if curT and wantedTraits[curT] then
+            tReady = tReady + 1
+        elseif not tNext then
+            local info = getCardInfo(h)
+            tNext = string.format("%s (%s)", (info and info.name) or humanizeKey(h.key), curT and getTraitNameByKey(curT) or "None")
+        end
+    end
+    return wantedGrades, wantedTraits, gReady, gNext, tReady, tNext
+end
+
+local function refreshRerollStatusPara()
+    local targets = resolveRerollTargets()
+    local _, _, gReady, gNext, tReady, tNext = summarizeRerollTargets(targets)
+    local total = #targets
+    if total == 0 then
+        safeSetDesc(RerollStatusPara, "No matching heroes found.")
+        return
+    end
+    safeSetDesc(RerollStatusPara, string.format(
+        "Grades: %d / %d Ready%s\nTraits: %d / %d Ready%s",
+        gReady,
+        total,
+        gNext and ("  |  Next: " .. gNext) or "  |  All Targets Met",
+        tReady,
+        total,
+        tNext and ("  |  Next: " .. tNext) or "  |  All Targets Met"
+    ))
+end
+
+local function rollOneTarget(hero, fieldName, wantedSet, cacheTbl, fastRemote, singleRemote, canFast, formatFn, titleTag)
+    local wantedList = {}
+    for k in pairs(wantedSet) do
+        table.insert(wantedList, k)
+    end
+    local got = nil
+    if canFast and #wantedList > 0 then
+        local okF, resF = invokeRemote(fastRemote, hero.id, wantedList)
+        if okF and type(resF) == "table" and type(resF.got) == "string" then
+            got = resF.got
+        end
+    end
+    if not got then
+        local okS, resS = invokeRemote(singleRemote, hero.id)
+        if okS and type(resS) == "string" then
+            got = resS
+        end
+    end
+    if got then
+        cacheTbl[hero.id] = { val = got, at = os.clock() }
+        if wantedSet[got] then
+            local info = getCardInfo(hero)
+            local hName = (info and info.name) or humanizeKey(hero.key)
+            safeNotify({
+                Title = titleTag,
+                Content = string.format("%s rolled [%s]!", hName, formatFn(got)),
+                Duration = 4,
+            })
+        end
+        return true
+    end
+    return false
+end
+
 task.spawn(function()
     restoreIdentity()
     while STATE.running do
         local doGrade = Options.AutoRollGradeToggle and Options.AutoRollGradeToggle.Value
         local doTrait = Options.AutoRollTraitToggle and Options.AutoRollTraitToggle.Value
+        local rolledSomething = false
         if (doGrade or doTrait) and (not STATE.isGradeBusy) and (not STATE.isTraitBusy) then
             local prog = getProgressSafe()
-            local pick = Options.RerollTargetHeroSelect and Options.RerollTargetHeroSelect.Value or "Team Leader"
-            local targets = {}
-            if pick == "Team Leader" then
-                local leader = getTeamSafe()[1]
-                if leader then
-                    table.insert(targets, leader)
-                end
-            elseif pick == "All Equipped Heroes" or pick == "Entire Equipped Team" then
-                targets = getTeamSafe()
-            else
-                local tid = HeroOptionMap[pick]
-                if tid then
-                    for _, c in ipairs(getCardsSafe()) do
-                        if c.id == tid then
-                            table.insert(targets, c)
-                            break
-                        end
-                    end
-                end
-            end
+            local targets = resolveRerollTargets()
+            local canFast = prog and prog.passes and prog.passes.fastRoll == true
+            local wantedGrades, wantedTraits = summarizeRerollTargets(targets)
 
-            if doGrade and prog and (prog.diamonds or 0) >= 1 and #targets > 0 then
+            if doGrade and prog and (prog.diamonds or 0) >= 1 and next(wantedGrades) ~= nil and #targets > 0 then
                 STATE.isGradeBusy = true
-                local wanted = {}
-                for _, g in ipairs(selectedMultiValues(Options.WantedGradesMulti and Options.WantedGradesMulti.Value)) do
-                    wanted[g] = true
-                end
-                if next(wanted) ~= nil then
-                    for _, hero in ipairs(targets) do
-                        if not hero.grade or not wanted[hero.grade] then
-                            local ok, res = invokeRemote("RollGrade", hero.id)
-                            if ok and type(res) == "string" and wanted[res] then
-                                safeNotify({ Title = "Grade Hit", Content = string.format("%s rolled Grade [%s]!", tostring(hero.key), res), Duration = 4 })
-                            end
-                            task.wait(0.22)
-                            break
-                        end
+                for _, hero in ipairs(targets) do
+                    local curG = getEffectiveHeroField(hero, STATE.optimisticGrades, "grade")
+                    if not curG or not wantedGrades[curG] then
+                        rolledSomething = rollOneTarget(hero, "grade", wantedGrades, STATE.optimisticGrades, "FastRollGrade", "RollGrade", canFast, function(g)
+                            return g
+                        end, "Grade Hit")
+                        break
                     end
                 end
                 STATE.isGradeBusy = false
             end
 
-            if doTrait and prog and (prog.traitStones or 0) >= 1 and #targets > 0 then
+            if doTrait and prog and (prog.traitStones or 0) >= 1 and next(wantedTraits) ~= nil and #targets > 0 then
                 STATE.isTraitBusy = true
-                local wantedKeys = {}
-                for _, lbl in ipairs(selectedMultiValues(Options.WantedTraitsMulti and Options.WantedTraitsMulti.Value)) do
-                    local key = TraitMap[lbl]
-                    if key then
-                        wantedKeys[key] = true
-                    end
-                end
-                if next(wantedKeys) ~= nil then
-                    for _, hero in ipairs(targets) do
-                        if not hero.trait or not wantedKeys[hero.trait] then
-                            local ok, res = invokeRemote("RollTrait", hero.id)
-                            if ok and type(res) == "string" and wantedKeys[res] then
-                                safeNotify({ Title = "Trait Hit", Content = string.format("%s rolled Trait [%s]!", tostring(hero.key), res), Duration = 4 })
-                            end
-                            task.wait(0.22)
-                            break
-                        end
+                for _, hero in ipairs(targets) do
+                    local curT = getEffectiveHeroField(hero, STATE.optimisticTraits, "trait")
+                    if not curT or not wantedTraits[curT] then
+                        rolledSomething = rollOneTarget(hero, "trait", wantedTraits, STATE.optimisticTraits, "FastRollTrait", "RollTrait", canFast, getTraitNameByKey, "Trait Hit")
+                        break
                     end
                 end
                 STATE.isTraitBusy = false
             end
         end
-        task.wait(0.25)
+        task.wait(rolledSomething and 0.14 or 0.45)
     end
 end)
 
@@ -3991,12 +4521,21 @@ task.spawn(function()
     while STATE.running do
         local prog = getProgressSafe()
         local nowClock = (GameMod.Clock and GameMod.Clock.now and GameMod.Clock.now()) or os.time()
+        local serverNow = nowClock
+        do
+            local okSN, sn = pcall(function()
+                return workspace:GetServerTimeNow()
+            end)
+            if okSN and type(sn) == "number" then
+                serverNow = sn
+            end
+        end
 
         if prog then
             -- Auto Collect & Send Expeditions
             if (Options.AutoCollectExpToggle and Options.AutoCollectExpToggle.Value) and prog.expeditions and prog.expeditions.away then
                 for _, awayEntry in ipairs(prog.expeditions.away) do
-                    if awayEntry.id and (awayEntry.ends or math.huge) <= nowClock then
+                    if awayEntry.id and (awayEntry.ends or math.huge) <= serverNow then
                         invokeRemote("ExpeditionCollect", awayEntry.id)
                         task.wait(0.25)
                     end
@@ -4008,8 +4547,15 @@ task.spawn(function()
                 local awaySet = getAwayHeroIdSet(prog)
                 local sparePool = {}
                 for _, c in ipairs(getCardsSafe()) do
-                    if c.id and not equippedSet[c.id] and not awaySet[c.id] and not c.favourite then
-                        table.insert(sparePool, { id = c.id, dps = getCardDps(c) })
+                    if c.id and c.away == nil and not equippedSet[c.id] and not awaySet[c.id] and not c.favourite then
+                        local expDps = nil
+                        if SharedMod.Expeditions and SharedMod.Expeditions.heroDps then
+                            local okHD, hDps = pcall(SharedMod.Expeditions.heroDps, c)
+                            if okHD and type(hDps) == "number" then
+                                expDps = hDps
+                            end
+                        end
+                        table.insert(sparePool, { id = c.id, dps = expDps or getCardDps(c) })
                     end
                 end
                 table.sort(sparePool, function(a, b)
@@ -4095,7 +4641,7 @@ task.spawn(function()
             -- Auto Open Owned Crates
             if Options.AutoOpenCratesToggle and Options.AutoOpenCratesToggle.Value and prog.crates then
                 for _, lbl in ipairs(selectedMultiValues(Options.TargetCratesMulti and Options.TargetCratesMulti.Value)) do
-                    local cKey = CrateMap[lbl]
+                    local cKey = CrateMap[lbl] or lbl
                     local qty = cKey and prog.crates[cKey] or 0
                     if qty and qty > 0 then
                         invokeRemote("OpenCrate", cKey, math.min(qty, 10))
@@ -4104,45 +4650,97 @@ task.spawn(function()
                 end
             end
 
-            -- Equipment: Auto Equip Best / Auto Fuse x3 / Auto Forge Trinkets
+            -- Equipment: Auto Equip Best / Auto Fuse x3 / Auto Scrap & Forge Trinkets
+            local function computeGearCritLoss(progData)
+                local b = nil
+                if GameMod.Roller and GameMod.Roller.boosts then
+                    local okB, resB = pcall(GameMod.Roller.boosts)
+                    if okB and type(resB) == "table" then
+                        b = resB
+                    end
+                end
+                local upg = (b and b.upgrades) or (progData and progData.upgrades) or {}
+                local tm = (b and b.team) or getTeamSafe()
+                local gr = (b and b.gear) or (progData and progData.gear)
+                if SharedMod.Boosts and SharedMod.Boosts.critLoss then
+                    local okCL, cl = pcall(SharedMod.Boosts.critLoss, upg, tm, gr)
+                    if okCL and type(cl) == "number" then
+                        return cl
+                    end
+                end
+                return 0
+            end
+
             if (Options.AutoEquipBestGearToggle and Options.AutoEquipBestGearToggle.Value) and prog.gear and prog.gear.bag and SharedMod.Equipment and not STATE.isGearBusy then
                 STATE.isGearBusy = true
                 local Equip = SharedMod.Equipment
-                local bestPerSlot = {}
-                for gid, piece in pairs(prog.gear.bag) do
-                    if type(piece) == "table" and Equip.slotFor and Equip.score then
-                        local slotKey = piece.slot
-                        if not slotKey and Equip.slotFor then
-                            local okSlot, resSlot = pcall(Equip.slotFor, piece)
-                            if okSlot then
-                                slotKey = resSlot
+                local critLoss = computeGearCritLoss(prog)
+                local slotGroups = {}
+                for _, def in ipairs(Equip.SLOTS or {
+                    { key = "helmet", takes = "helmet" },
+                    { key = "waist", takes = "waist" },
+                    { key = "body", takes = "body" },
+                    { key = "ring", takes = "ring" },
+                    { key = "pants", takes = "pants" },
+                    { key = "ring2", takes = "ring" },
+                    { key = "boots", takes = "boots" },
+                    { key = "amulet", takes = "amulet" },
+                }) do
+                    slotGroups[def.takes] = slotGroups[def.takes] or {}
+                    table.insert(slotGroups[def.takes], def.key)
+                end
+
+                local equippedAny = false
+                for takes, slotKeys in pairs(slotGroups) do
+                    local triedIds = {}
+                    for _ = 1, #slotKeys do
+                        local bag = prog.gear and prog.gear.bag or {}
+                        local worn = prog.gear and prog.gear.worn or {}
+                        local wornIds = {}
+                        local hasEmpty = false
+                        local weakestWornScore = math.huge
+                        for _, sk in ipairs(slotKeys) do
+                            local wid = worn[sk]
+                            local wPiece = wid and bag[wid]
+                            if wid and wPiece and Equip.score then
+                                wornIds[wid] = true
+                                local okW, ws = pcall(Equip.score, wPiece, critLoss)
+                                if okW and type(ws) == "number" and ws < weakestWornScore then
+                                    weakestWornScore = ws
+                                end
+                            else
+                                hasEmpty = true
                             end
                         end
-                        if slotKey then
-                            local okS, sc = pcall(Equip.score, piece, prog.unit or 0)
-                            if okS and type(sc) == "number" then
-                                local prev = bestPerSlot[slotKey]
-                                if not prev or sc > prev.score then
-                                    bestPerSlot[slotKey] = { id = gid, score = sc }
+
+                        local bestId, bestScore = nil, -math.huge
+                        for gid, piece in pairs(bag) do
+                            if type(piece) == "table" and piece.slot == takes and not wornIds[gid] and not triedIds[gid] and Equip.score then
+                                local okS, sc = pcall(Equip.score, piece, critLoss)
+                                if okS and type(sc) == "number" and sc > bestScore then
+                                    bestId = gid
+                                    bestScore = sc
                                 end
                             end
                         end
-                    end
-                end
-                for slotKey, best in pairs(bestPerSlot) do
-                    local wornId = prog.gear.worn and prog.gear.worn[slotKey]
-                    local wornPiece = wornId and prog.gear.bag[wornId]
-                    local wornScore = -1
-                    if wornPiece and Equip.score then
-                        local okW, ws = pcall(Equip.score, wornPiece, prog.unit or 0)
-                        if okW and type(ws) == "number" then
-                            wornScore = ws
+
+                        if bestId and (hasEmpty or bestScore > weakestWornScore + 1e-6) then
+                            triedIds[bestId] = true
+                            local okEq, resEq = invokeRemote("Gear", "equip", bestId)
+                            if okEq and resEq ~= false then
+                                equippedAny = true
+                                task.wait(0.2)
+                                prog = getProgressSafe() or prog
+                            else
+                                break
+                            end
+                        else
+                            break
                         end
                     end
-                    if best.id ~= wornId and best.score > wornScore then
-                        invokeRemote("Gear", "equip", best.id)
-                        task.wait(0.2)
-                    end
+                end
+                if equippedAny then
+                    prog = getProgressSafe() or prog
                 end
                 STATE.isGearBusy = false
             end
@@ -4150,44 +4748,181 @@ task.spawn(function()
             if (Options.AutoFuseGearToggle and Options.AutoFuseGearToggle.Value) and prog.gear and prog.gear.bag and not STATE.isGearBusy then
                 STATE.isGearBusy = true
                 local Equip = SharedMod.Equipment
+                local critLoss = computeGearCritLoss(prog)
+                local maxTier = (Equip and Equip.TIERS) or 20
+                local wornIds = {}
+                if prog.gear.worn then
+                    for _, wid in pairs(prog.gear.worn) do
+                        wornIds[wid] = true
+                    end
+                end
                 local buckets = {}
                 for gid, piece in pairs(prog.gear.bag) do
-                    if type(piece) == "table" then
-                        local isWorn = false
-                        if Equip and Equip.wearing then
+                    if type(piece) == "table" and (piece.rolls or 0) == 0 then
+                        local isWorn = wornIds[gid] == true
+                        if not isWorn and Equip and Equip.wearing then
                             local okWorn, wornRes = pcall(Equip.wearing, prog.gear, gid)
                             isWorn = okWorn and wornRes ~= nil
                         end
-                        if not isWorn and (piece.tier or 1) < (Equip and Equip.TIERS or 20) then
-                            local bKey = tostring(piece.key or piece.slot or "g") .. "|" .. tostring(piece.rarity or 1) .. "|" .. tostring(piece.tier or 1)
-                            buckets[bKey] = buckets[bKey] or {}
-                            table.insert(buckets[bKey], gid)
+                        local tier = tonumber(piece.tier) or 1
+                        if not isWorn and tier < maxTier then
+                            local sc = 0
+                            if Equip and Equip.score then
+                                local okS, resS = pcall(Equip.score, piece, critLoss)
+                                if okS and type(resS) == "number" then
+                                    sc = resS
+                                end
+                            end
+                            buckets[tier] = buckets[tier] or {}
+                            table.insert(buckets[tier], { id = gid, rarity = piece.rarity or 1, score = sc })
                         end
                     end
                 end
-                for _, ids in pairs(buckets) do
-                    if #ids >= 3 then
-                        invokeRemote("Gear", "fuse", ids[1], { ids[2], ids[3] })
-                        task.wait(0.3)
-                        break
+                local tierKeys = {}
+                for t, list in pairs(buckets) do
+                    if #list >= 3 then
+                        table.insert(tierKeys, t)
                     end
+                end
+                table.sort(tierKeys)
+                for _, t in ipairs(tierKeys) do
+                    local list = buckets[t]
+                    table.sort(list, function(a, b)
+                        if a.rarity ~= b.rarity then
+                            return a.rarity < b.rarity
+                        end
+                        return a.score < b.score
+                    end)
+                    invokeRemote("Gear", "fuse", list[1].id, { list[2].id, list[3].id })
+                    task.wait(0.3)
+                    prog = getProgressSafe() or prog
+                    break
                 end
                 STATE.isGearBusy = false
             end
 
-            if (Options.AutoForgeTrinketToggle and Options.AutoForgeTrinketToggle.Value) and (prog.dust or 0) > 0 and SharedMod.Trinkets and SharedMod.Trinkets.tierCost then
-                for _, key in ipairs(prog.trinketSlots or {}) do
-                    local curTier = (prog.trinketTiers and prog.trinketTiers[key]) or 0
-                    if curTier < (SharedMod.Trinkets.TIERS or 20) then
-                        local okC, cost = pcall(SharedMod.Trinkets.tierCost, curTier + 1, key)
-                        if okC and type(cost) == "number" and cost > 0 then
-                            local spend = math.min(prog.dust, cost)
-                            if spend > 0 then
-                                invokeRemote("TrinketUpgrade", key, spend)
-                                task.wait(0.3)
-                                break
+            if (Options.AutoScrapTrinketsToggle and Options.AutoScrapTrinketsToggle.Value) and prog.trinkets and SharedMod.Trinkets then
+                local Trinkets = SharedMod.Trinkets
+                local scrappedAny = false
+                for key, count in pairs(prog.trinkets) do
+                    if type(count) == "number" and count > 1 then
+                        local spare = math.max(0, math.floor(count) - 1)
+                        if Trinkets.spare then
+                            local okSp, spRes = pcall(Trinkets.spare, prog.trinkets, key)
+                            if okSp and type(spRes) == "number" then
+                                spare = spRes
                             end
                         end
+                        local canLvl = false
+                        if Trinkets.canLevel then
+                            local okLvl, lvlRes = pcall(Trinkets.canLevel, prog.trinkets, prog.trinketLevels, key)
+                            canLvl = okLvl and lvlRes == true
+                        end
+                        local dustEach = 0
+                        if Trinkets.dust then
+                            local okD, dRes = pcall(Trinkets.dust, key)
+                            if okD and type(dRes) == "number" then
+                                dustEach = dRes
+                            end
+                        end
+                        if spare > 0 and not canLvl and dustEach > 0 then
+                            local okSc, resSc = invokeRemote("Trinket", "disenchant", key, spare)
+                            if okSc and resSc ~= false then
+                                scrappedAny = true
+                            end
+                            task.wait(0.2)
+                        end
+                    end
+                end
+                if scrappedAny then
+                    prog = getProgressSafe() or prog
+                end
+            end
+
+            if (Options.AutoForgeTrinketToggle and Options.AutoForgeTrinketToggle.Value) and (prog.dust or 0) > 0 and prog.trinkets and SharedMod.Trinkets and SharedMod.Trinkets.tierCost then
+                local Trinkets = SharedMod.Trinkets
+                local maxTier = (Trinkets.tierMost and Trinkets.tierMost(prog.best or 1)) or Trinkets.TIERS or 20
+                local forgeMode = (Options.ForgeModeSelect and Options.ForgeModeSelect.Value) or "100% Safe"
+                local equippedOrder = {}
+                local extraOwned = {}
+                local seenTrinket = {}
+
+                local function makeForgeCandidate(tKey)
+                    if type(tKey) ~= "string" or seenTrinket[tKey] then
+                        return nil
+                    end
+                    seenTrinket[tKey] = true
+                    if (prog.trinkets[tKey] or 0) <= 0 then
+                        return nil
+                    end
+                    if Trinkets.tierGrows then
+                        local okG, grows = pcall(Trinkets.tierGrows, tKey)
+                        if not (okG and grows) then
+                            return nil
+                        end
+                    end
+                    local curTier = 1
+                    if Trinkets.tier then
+                        local okT, tVal = pcall(Trinkets.tier, prog.trinketTiers, tKey)
+                        if okT and type(tVal) == "number" then
+                            curTier = tVal
+                        end
+                    elseif prog.trinketTiers and type(prog.trinketTiers[tKey]) == "number" then
+                        curTier = math.max(1, math.floor(prog.trinketTiers[tKey]))
+                    end
+                    if curTier >= maxTier then
+                        return nil
+                    end
+                    local okC, cost = pcall(Trinkets.tierCost, curTier, tKey)
+                    if okC and type(cost) == "number" and cost > 0 then
+                        return { key = tKey, tier = curTier, cost = cost }
+                    end
+                    return nil
+                end
+
+                for _, key in ipairs(prog.trinketSlots or {}) do
+                    local c = makeForgeCandidate(key)
+                    if c then
+                        table.insert(equippedOrder, c)
+                    end
+                end
+                for key in pairs(prog.trinkets) do
+                    local c = makeForgeCandidate(key)
+                    if c then
+                        table.insert(extraOwned, c)
+                    end
+                end
+                table.sort(extraOwned, function(a, b)
+                    if a.cost ~= b.cost then
+                        return a.cost < b.cost
+                    end
+                    return a.key < b.key
+                end)
+
+                local ordered = {}
+                for _, c in ipairs(equippedOrder) do
+                    table.insert(ordered, c)
+                end
+                for _, c in ipairs(extraOwned) do
+                    table.insert(ordered, c)
+                end
+
+                local picked = nil
+                for _, c in ipairs(ordered) do
+                    if prog.dust >= c.cost then
+                        picked = c
+                        break
+                    end
+                end
+                if not picked and forgeMode == "Spend Any Shards" and #ordered > 0 then
+                    picked = ordered[1]
+                end
+
+                if picked then
+                    local spend = (forgeMode == "100% Safe") and picked.cost or math.min(prog.dust, picked.cost)
+                    if spend > 0 then
+                        invokeRemote("TrinketUpgrade", picked.key, spend)
+                        task.wait(0.3)
                     end
                 end
             end
@@ -4285,11 +5020,13 @@ task.spawn(function()
                 STATE.activeMode,
                 stgNow,
                 isBoss and " [BOSS]" or "",
-                tKey and (tostring(tKey) .. " F" .. tostring(tFloor or 1)) or "None",
+                tKey and (humanizeKey(tKey) .. " F" .. tostring(tFloor or 1)) or "None",
                 formatNumberShort(teamDps),
                 stormTxt,
                 formatNumberShort(prog.dust or 0)
             ))
+            refreshSellStatusPara(computeSellEvaluation(prog))
+            refreshRerollStatusPara()
         end
 
         if Options.TimedRejoinToggle and Options.TimedRejoinToggle.Value then
@@ -4359,6 +5096,9 @@ pcall(function()
 end)
 
 restoreDynamicDropdown("RollModeSelect", { "Fast Roll", "Game Auto" }, savedDynamicValues, { ["Fast Direct (Skip Anim)"] = "Fast Roll", ["Native Auto Roll"] = "Game Auto" })
+restoreDynamicDropdown("SellCutoffModeSelect", { "Manual Input", "Auto: Strongest Hero", "Auto: Weakest Team Slot" }, savedDynamicValues)
+restoreDynamicDropdown("AutoSellMaxRarity", AUTO_SELL_RARITY_VALUES, savedDynamicValues)
+restoreDynamicDropdown("RerollTargetHeroSelect", InitialHeroOpts, savedDynamicValues, { ["Entire Equipped Team"] = "All Equipped Heroes" })
 restoreDynamicDropdown("AutoPrestigeMode", { "Off", "At Target Stage", "When Stuck", "Stage or Stuck" }, savedDynamicValues, { ["When Stuck (No Progress)"] = "When Stuck" })
 restoreDynamicDropdown("StoneAutoSlotMode", { "None (Free Run)", "Best Rarity", "Highest Tier", "Highest Share %" }, savedDynamicValues, { ["Best Rarity Stone"] = "Best Rarity", ["Highest Tier Stone"] = "Highest Tier", ["Highest Share% Stone"] = "Highest Share %" })
 restoreDynamicDropdown("TraderWaresMulti", TraderWareLabels, savedDynamicValues, TraderWareAliasMap)
@@ -4371,6 +5111,8 @@ restoreDynamicDropdown("WantedGradesMulti", GradeNames, savedDynamicValues)
 restoreDynamicDropdown("WantedTraitsMulti", TraitLabels, savedDynamicValues)
 restoreDynamicDropdown("TargetTowerSelect", TowerLabels, savedDynamicValues)
 restoreDynamicDropdown("FpsTargetsMulti", FPS_TARGET_OPTIONS, savedDynamicValues)
+refreshSellStatusPara(computeSellEvaluation(getProgressSafe()))
+refreshRerollStatusPara()
 
 Window:SelectTab(1)
 
