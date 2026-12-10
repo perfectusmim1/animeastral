@@ -886,7 +886,13 @@ local function getCardInfo(card)
 
         if Cards.odds then
             local ok, o = pcall(Cards.odds, card)
-            if ok and type(o) == "number" then
+            if ok and type(o) == "number" and o == o then
+                if Cards.shown then
+                    local okS, shownOdds = pcall(Cards.shown, o)
+                    if okS and type(shownOdds) == "number" and shownOdds == shownOdds then
+                        o = shownOdds
+                    end
+                end
                 odds = o
             end
         end
@@ -1027,7 +1033,12 @@ local function getTraitNameByKey(traitKey)
 end
 
 local function getHeroPickerOptions()
-    local names = { "All Equipped Heroes", "Team Leader" }
+    local names = {
+        "All Equipped Heroes",
+        "Equipped Top 5 (Best Chance)",
+        "Equipped Top 10 (Best Chance)",
+        "Team Leader",
+    }
     local map = {}
     local cards = {}
     for _, c in ipairs(getCardsSafe()) do
@@ -1243,10 +1254,43 @@ local function getCardOddsValue(card)
     if SharedMod.Cards and SharedMod.Cards.odds then
         local ok, val = pcall(SharedMod.Cards.odds, card)
         if ok and type(val) == "number" and val == val then
+            if SharedMod.Cards.shown then
+                local okS, shownVal = pcall(SharedMod.Cards.shown, val)
+                if okS and type(shownVal) == "number" and shownVal == shownVal then
+                    return shownVal
+                end
+            end
             return val
         end
     end
     return 1
+end
+
+local function getSoulStormStatus()
+    local nowTs = nil
+    pcall(function()
+        nowTs = workspace:GetServerTimeNow()
+    end)
+    if type(nowTs) ~= "number" then
+        nowTs = (GameMod.Clock and GameMod.Clock.now and GameMod.Clock.now()) or os.time()
+    end
+    local stormAttr = (SharedMod.SoulStorm and SharedMod.SoulStorm.UNTIL) or "SoulStormUntil"
+    local stormUntil = ReplicatedStorage:GetAttribute(stormAttr)
+    if type(stormUntil) == "number" and stormUntil > nowTs then
+        return true, stormUntil - nowTs
+    end
+    local qAttr = (SharedMod.SoulStorm and SharedMod.SoulStorm.QUEUE) or "SoulStormQueue"
+    local rawQ = ReplicatedStorage:GetAttribute(qAttr)
+    if type(rawQ) == "string" and SharedMod.SoulStorm and SharedMod.SoulStorm.read and SharedMod.SoulStorm.running then
+        local okR, parsed = pcall(SharedMod.SoulStorm.read, rawQ)
+        if okR and type(parsed) == "table" then
+            local okRun, idx, _, endTs = pcall(SharedMod.SoulStorm.running, parsed, nowTs)
+            if okRun and idx ~= nil and type(endTs) == "number" and endTs > nowTs then
+                return true, endTs - nowTs
+            end
+        end
+    end
+    return false, 0
 end
 
 local function getAutoSellCutoffStats(mode, manualLimit)
@@ -2600,7 +2644,7 @@ Tabs.Combat:AddSection("Auto Prestige")
 
 Tabs.Combat:AddDropdown("AutoPrestigeMode", {
     Title = "Prestige Mode",
-    Values = { "Off", "At Target Stage", "When Stuck", "Stage or Stuck" },
+    Values = { "Off", "At Target Stage", "When Stuck", "Stage or Stuck", "10x Event Only (Target Stage)" },
     Multi = false,
     Default = "When Stuck",
     Callback = function()
@@ -2901,7 +2945,7 @@ Tabs.Heroes:AddButton({
         pcall(function()
             TargetHeroDropdown:SetValues(newOpts)
         end)
-        safeNotify({ Title = "Heroes", Content = "Updated hero list (" .. tostring(#newOpts - 2) .. " heroes).", Duration = 2 })
+        safeNotify({ Title = "Heroes", Content = "Updated hero list (" .. tostring(math.max(0, #newOpts - 4)) .. " heroes).", Duration = 2 })
     end,
 })
 
@@ -3061,6 +3105,16 @@ Tabs.Gear:AddToggle("AutoOpenCratesToggle", {
     end,
 })
 
+Tabs.Gear:AddDropdown("GearEquipModeSelect", {
+    Title = "Gear Equip Mode",
+    Values = { "Balanced (Game Default)", "Best Damage", "Best Coins (Gold)", "Damage + Coins Hybrid" },
+    Multi = false,
+    Default = "Balanced (Game Default)",
+    Callback = function()
+        restoreIdentity()
+    end,
+})
+
 Tabs.Gear:AddToggle("AutoEquipBestGearToggle", {
     Title = "Auto Equip Gear",
     Default = false,
@@ -3090,6 +3144,16 @@ Tabs.Gear:AddDropdown("ForgeModeSelect", {
     Values = { "100% Safe", "Spend Any Shards" },
     Multi = false,
     Default = "100% Safe",
+    Callback = function()
+        restoreIdentity()
+    end,
+})
+
+Tabs.Gear:AddDropdown("ForgeScopeSelect", {
+    Title = "Forge Trinket Scope",
+    Values = { "Equipped Only", "Equipped First (Then Bag)", "Cheapest Owned" },
+    Multi = false,
+    Default = "Equipped First (Then Bag)",
     Callback = function()
         restoreIdentity()
     end,
@@ -3643,14 +3707,6 @@ Tabs.Safety:AddToggle("BlackScreenToggle", {
 --//===========================================================================//
 --// TAB 8: SETTINGS + FULL CLEANUP HOOK
 --//===========================================================================//
-Tabs.Settings:AddToggle("AutoSaveConfigToggle", {
-    Title = "Auto Save Settings",
-    Default = true,
-    Callback = function()
-        restoreIdentity()
-    end,
-})
-
 local function fullCleanup()
     if STATE.unloaded then
         return
@@ -4304,7 +4360,12 @@ task.spawn(function()
             local canPrestige = SharedMod.Souls and SharedMod.Souls.open and SharedMod.Souls.open(prog.stage or 1)
             if canPrestige and mode ~= "Off" then
                 local shouldTrigger = false
-                if (mode == "At Target Stage" or mode == "Stage or Stuck") and (prog.stage or 1) >= targetStage then
+                if mode == "10x Event Only (Target Stage)" then
+                    local stormOn = getSoulStormStatus()
+                    if stormOn and (prog.stage or 1) >= targetStage then
+                        shouldTrigger = true
+                    end
+                elseif (mode == "At Target Stage" or mode == "Stage or Stuck") and (prog.stage or 1) >= targetStage then
                     shouldTrigger = true
                 elseif (mode == "When Stuck" or mode == "When Stuck (No Progress)" or mode == "Stage or Stuck") and (os.clock() - STATE.lastStageTime) >= stuckWait then
                     shouldTrigger = true
@@ -4366,6 +4427,22 @@ local function resolveRerollTargets()
         local leader = getTeamSafe()[1]
         if leader then
             table.insert(targets, leader)
+        end
+    elseif pick == "Equipped Top 5 (Best Chance)" or pick == "Equipped Top 10 (Best Chance)" then
+        local limitN = (pick == "Equipped Top 5 (Best Chance)") and 5 or 10
+        local team = {}
+        for _, c in ipairs(getTeamSafe()) do
+            table.insert(team, c)
+        end
+        table.sort(team, function(a, b)
+            local oa, ob = getCardOddsValue(a), getCardOddsValue(b)
+            if oa ~= ob then
+                return oa > ob
+            end
+            return getCardDps(a) > getCardDps(b)
+        end)
+        for i = 1, math.min(limitN, #team) do
+            table.insert(targets, team[i])
         end
     elseif pick == "All Equipped Heroes" or pick == "Entire Equipped Team" then
         targets = getTeamSafe()
@@ -4671,10 +4748,78 @@ task.spawn(function()
                 return 0
             end
 
+            local function scoreGearByMode(piece, equipMod, critLoss, gearMode)
+                if type(piece) ~= "table" then
+                    return -1
+                end
+                local baseScore = 0
+                if equipMod and equipMod.score then
+                    local okS, resS = pcall(equipMod.score, piece, critLoss)
+                    if okS and type(resS) == "number" then
+                        baseScore = resS
+                    end
+                end
+                if not gearMode or gearMode == "Balanced (Game Default)" then
+                    return baseScore
+                end
+
+                local DMG_KINDS = {
+                    dps = true, boss = true, critDamage = true, critChance = true,
+                    speed = true, fury = true, ability = true, rush = true, reach = true,
+                }
+                local GOLD_KINDS = { gold = true, bossgold = true }
+
+                local dmgStages, dmgShare = 0, 0
+                local goldStages = 0
+                local kindsTbl = equipMod and equipMod.KINDS
+                for _, line in ipairs(piece.lines or {}) do
+                    local k = line.kind
+                    local v = tonumber(line.value) or 0
+                    if k == "dps" or k == "boss" then
+                        dmgStages = dmgStages + v
+                    elseif k == "critDamage" then
+                        dmgStages = dmgStages + math.max(0, v - (critLoss or 0))
+                    elseif k == "fury" or k == "rush" then
+                        dmgStages = dmgStages + v * 0.25
+                    elseif DMG_KINDS[k] then
+                        local kDef = kindsTbl and kindsTbl[k]
+                        local maxV = (kDef and kDef.most and kDef.most[#kDef.most]) or 1
+                        dmgShare = dmgShare + (v / math.max(1e-6, maxV))
+                    elseif k == "gold" then
+                        goldStages = goldStages + v
+                    elseif k == "bossgold" then
+                        goldStages = goldStages + v * 0.65
+                    end
+                end
+
+                local setKind = nil
+                if equipMod and equipMod.SETS and piece.set then
+                    for _, s in ipairs(equipMod.SETS) do
+                        if s.key == piece.set then
+                            setKind = s.kind
+                            break
+                        end
+                    end
+                end
+
+                if gearMode == "Best Damage" then
+                    local setBonus = (setKind and DMG_KINDS[setKind]) and 15 or 0
+                    return dmgStages * 1000 + dmgShare * 400 + setBonus + (tonumber(piece.tier) or 0) * 0.01
+                elseif gearMode == "Best Coins (Gold)" then
+                    local setBonus = (setKind and GOLD_KINDS[setKind]) and 500 or 0
+                    return goldStages * 1000 + setBonus + baseScore * 0.001 + (tonumber(piece.tier) or 0) * 0.01
+                elseif gearMode == "Damage + Coins Hybrid" then
+                    local setBonus = (setKind and (DMG_KINDS[setKind] or GOLD_KINDS[setKind])) and 150 or 0
+                    return (dmgStages + goldStages) * 1000 + dmgShare * 250 + setBonus + (tonumber(piece.tier) or 0) * 0.01
+                end
+                return baseScore
+            end
+
             if (Options.AutoEquipBestGearToggle and Options.AutoEquipBestGearToggle.Value) and prog.gear and prog.gear.bag and SharedMod.Equipment and not STATE.isGearBusy then
                 STATE.isGearBusy = true
                 local Equip = SharedMod.Equipment
                 local critLoss = computeGearCritLoss(prog)
+                local gearMode = (Options.GearEquipModeSelect and Options.GearEquipModeSelect.Value) or "Balanced (Game Default)"
                 local slotGroups = {}
                 for _, def in ipairs(Equip.SLOTS or {
                     { key = "helmet", takes = "helmet" },
@@ -4702,10 +4847,10 @@ task.spawn(function()
                         for _, sk in ipairs(slotKeys) do
                             local wid = worn[sk]
                             local wPiece = wid and bag[wid]
-                            if wid and wPiece and Equip.score then
+                            if wid and wPiece then
                                 wornIds[wid] = true
-                                local okW, ws = pcall(Equip.score, wPiece, critLoss)
-                                if okW and type(ws) == "number" and ws < weakestWornScore then
+                                local ws = scoreGearByMode(wPiece, Equip, critLoss, gearMode)
+                                if ws < weakestWornScore then
                                     weakestWornScore = ws
                                 end
                             else
@@ -4715,9 +4860,9 @@ task.spawn(function()
 
                         local bestId, bestScore = nil, -math.huge
                         for gid, piece in pairs(bag) do
-                            if type(piece) == "table" and piece.slot == takes and not wornIds[gid] and not triedIds[gid] and Equip.score then
-                                local okS, sc = pcall(Equip.score, piece, critLoss)
-                                if okS and type(sc) == "number" and sc > bestScore then
+                            if type(piece) == "table" and piece.slot == takes and not wornIds[gid] and not triedIds[gid] then
+                                local sc = scoreGearByMode(piece, Equip, critLoss, gearMode)
+                                if sc > bestScore then
                                     bestId = gid
                                     bestScore = sc
                                 end
@@ -4843,11 +4988,12 @@ task.spawn(function()
                 local Trinkets = SharedMod.Trinkets
                 local maxTier = (Trinkets.tierMost and Trinkets.tierMost(prog.best or 1)) or Trinkets.TIERS or 20
                 local forgeMode = (Options.ForgeModeSelect and Options.ForgeModeSelect.Value) or "100% Safe"
+                local forgeScope = (Options.ForgeScopeSelect and Options.ForgeScopeSelect.Value) or "Equipped First (Then Bag)"
                 local equippedOrder = {}
                 local extraOwned = {}
                 local seenTrinket = {}
 
-                local function makeForgeCandidate(tKey)
+                local function makeForgeCandidate(tKey, isEquipped)
                     if type(tKey) ~= "string" or seenTrinket[tKey] then
                         return nil
                     end
@@ -4875,36 +5021,51 @@ task.spawn(function()
                     end
                     local okC, cost = pcall(Trinkets.tierCost, curTier, tKey)
                     if okC and type(cost) == "number" and cost > 0 then
-                        return { key = tKey, tier = curTier, cost = cost }
+                        return { key = tKey, tier = curTier, cost = cost, equipped = isEquipped == true }
                     end
                     return nil
                 end
 
                 for _, key in ipairs(prog.trinketSlots or {}) do
-                    local c = makeForgeCandidate(key)
+                    local c = makeForgeCandidate(key, true)
                     if c then
                         table.insert(equippedOrder, c)
                     end
                 end
-                for key in pairs(prog.trinkets) do
-                    local c = makeForgeCandidate(key)
-                    if c then
-                        table.insert(extraOwned, c)
+                if forgeScope ~= "Equipped Only" then
+                    for key in pairs(prog.trinkets) do
+                        local c = makeForgeCandidate(key, false)
+                        if c then
+                            table.insert(extraOwned, c)
+                        end
                     end
+                    table.sort(extraOwned, function(a, b)
+                        if a.cost ~= b.cost then
+                            return a.cost < b.cost
+                        end
+                        return a.key < b.key
+                    end)
                 end
-                table.sort(extraOwned, function(a, b)
-                    if a.cost ~= b.cost then
-                        return a.cost < b.cost
-                    end
-                    return a.key < b.key
-                end)
 
                 local ordered = {}
                 for _, c in ipairs(equippedOrder) do
                     table.insert(ordered, c)
                 end
-                for _, c in ipairs(extraOwned) do
-                    table.insert(ordered, c)
+                if forgeScope ~= "Equipped Only" then
+                    for _, c in ipairs(extraOwned) do
+                        table.insert(ordered, c)
+                    end
+                    if forgeScope == "Cheapest Owned" then
+                        table.sort(ordered, function(a, b)
+                            if a.cost ~= b.cost then
+                                return a.cost < b.cost
+                            end
+                            if a.equipped ~= b.equipped then
+                                return a.equipped
+                            end
+                            return a.key < b.key
+                        end)
+                    end
                 end
 
                 local picked = nil
@@ -4963,11 +5124,10 @@ task.spawn(function()
     end
 end)
 
--- Live HUD Telemetry Updater & Config AutoSave & Timed Rejoin
+-- Live HUD Telemetry Updater & Timed Rejoin
 task.spawn(function()
     restoreIdentity()
     local bootAt = os.clock()
-    local lastSaveAt = os.clock()
     while STATE.running do
         local prog = getProgressSafe()
         if prog then
@@ -4999,10 +5159,9 @@ task.spawn(function()
             ))
 
             local stormTxt = "Inactive"
-            local stormAttr = (SharedMod.SoulStorm and SharedMod.SoulStorm.UNTIL) or "SoulStormUntil"
-            local stormUntil = ReplicatedStorage:GetAttribute(stormAttr)
-            if type(stormUntil) == "number" and stormUntil > ((GameMod.Clock and GameMod.Clock.now and GameMod.Clock.now()) or os.time()) then
-                stormTxt = "ACTIVE (" .. formatTimeLeft(stormUntil - ((GameMod.Clock and GameMod.Clock.now and GameMod.Clock.now()) or os.time())) .. ")"
+            local stormOn, stormLeft = getSoulStormStatus()
+            if stormOn then
+                stormTxt = "ACTIVE (" .. formatTimeLeft(stormLeft) .. ")"
             end
             local stgNow, isBoss = 1, false
             if GameMod.Battle and GameMod.Battle.stage then
@@ -5035,14 +5194,6 @@ task.spawn(function()
                 rejoinCurrentServer()
                 break
             end
-        end
-
-        if Options.AutoSaveConfigToggle and Options.AutoSaveConfigToggle.Value and (os.clock() - lastSaveAt) >= 20 then
-            lastSaveAt = os.clock()
-            restoreIdentity()
-            pcall(function()
-                SaveManager:Save("autosave")
-            end)
         end
 
         task.wait(1.0)
@@ -5099,7 +5250,10 @@ restoreDynamicDropdown("RollModeSelect", { "Fast Roll", "Game Auto" }, savedDyna
 restoreDynamicDropdown("SellCutoffModeSelect", { "Manual Input", "Auto: Strongest Hero", "Auto: Weakest Team Slot" }, savedDynamicValues)
 restoreDynamicDropdown("AutoSellMaxRarity", AUTO_SELL_RARITY_VALUES, savedDynamicValues)
 restoreDynamicDropdown("RerollTargetHeroSelect", InitialHeroOpts, savedDynamicValues, { ["Entire Equipped Team"] = "All Equipped Heroes" })
-restoreDynamicDropdown("AutoPrestigeMode", { "Off", "At Target Stage", "When Stuck", "Stage or Stuck" }, savedDynamicValues, { ["When Stuck (No Progress)"] = "When Stuck" })
+restoreDynamicDropdown("AutoPrestigeMode", { "Off", "At Target Stage", "When Stuck", "Stage or Stuck", "10x Event Only (Target Stage)" }, savedDynamicValues, { ["When Stuck (No Progress)"] = "When Stuck" })
+restoreDynamicDropdown("GearEquipModeSelect", { "Balanced (Game Default)", "Best Damage", "Best Coins (Gold)", "Damage + Coins Hybrid" }, savedDynamicValues)
+restoreDynamicDropdown("ForgeModeSelect", { "100% Safe", "Spend Any Shards" }, savedDynamicValues)
+restoreDynamicDropdown("ForgeScopeSelect", { "Equipped Only", "Equipped First (Then Bag)", "Cheapest Owned" }, savedDynamicValues)
 restoreDynamicDropdown("StoneAutoSlotMode", { "None (Free Run)", "Best Rarity", "Highest Tier", "Highest Share %" }, savedDynamicValues, { ["Best Rarity Stone"] = "Best Rarity", ["Highest Tier Stone"] = "Highest Tier", ["Highest Share% Stone"] = "Highest Share %" })
 restoreDynamicDropdown("TraderWaresMulti", TraderWareLabels, savedDynamicValues, TraderWareAliasMap)
 restoreDynamicDropdown("TraderCurrencyMulti", TraderCurrencyLabels, savedDynamicValues, TraderCurrencyAliasMap)
