@@ -3107,19 +3107,32 @@ Tabs.Gear:AddToggle("AutoOpenCratesToggle", {
 
 Tabs.Gear:AddDropdown("GearEquipModeSelect", {
     Title = "Gear Equip Mode",
-    Values = { "Balanced (Game Default)", "Best Damage", "Best Coins (Gold)", "Damage + Coins Hybrid" },
+    Values = {
+        "Balanced (Game Default)",
+        "Best Damage",
+        "Best Coins (Gold)",
+        "Damage + Coins Hybrid",
+        "Smart: Gold -> Damage (+5 Stages)",
+        "Smart: Hybrid -> Damage (+5 Stages)",
+    },
     Multi = false,
     Default = "Balanced (Game Default)",
     Callback = function()
         restoreIdentity()
+        if STATE.triggerGearEquip then
+            task.spawn(STATE.triggerGearEquip)
+        end
     end,
 })
 
 Tabs.Gear:AddToggle("AutoEquipBestGearToggle", {
     Title = "Auto Equip Gear",
     Default = false,
-    Callback = function()
+    Callback = function(Value)
         restoreIdentity()
+        if Value and STATE.triggerGearEquip then
+            task.spawn(STATE.triggerGearEquip)
+        end
     end,
 })
 
@@ -4589,7 +4602,341 @@ task.spawn(function()
     end
 end)
 
--- Expeditions, Goblin Trader, Crates, Equipment, Forge & Rewards Loop
+-- Fast Gear Engine (Exact Game Stat Weights, Smart Gold->Damage +5 Stages, Concurrent Equip)
+local GearEngine = {}
+do
+    local DMG_KINDS = {
+        dps = true, boss = true, critDamage = true, critChance = true,
+        speed = true, fury = true, ability = true, rush = true, reach = true,
+    }
+    local GOLD_KINDS = { gold = true, bossgold = true }
+
+    function GearEngine.critLoss(progData)
+        local b = nil
+        if GameMod.Roller and GameMod.Roller.boosts then
+            local okB, resB = pcall(GameMod.Roller.boosts)
+            if okB and type(resB) == "table" then
+                b = resB
+            end
+        end
+        local upg = (b and b.upgrades) or (progData and progData.upgrades) or {}
+        local tm = (b and b.team) or getTeamSafe()
+        local gr = (b and b.gear) or (progData and progData.gear and SharedMod.Equipment and SharedMod.Equipment.worn and SharedMod.Equipment.worn(progData.gear))
+        if SharedMod.Boosts and SharedMod.Boosts.critLoss then
+            local okCL, cl = pcall(SharedMod.Boosts.critLoss, upg, tm, gr)
+            if okCL and type(cl) == "number" then
+                return cl
+            end
+        end
+        return 0
+    end
+
+    function GearEngine.score(piece, equipMod, critLoss, gearMode)
+        if type(piece) ~= "table" then
+            return -1
+        end
+        local baseScore = 0
+        if equipMod and equipMod.score then
+            local okS, resS = pcall(equipMod.score, piece, critLoss)
+            if okS and type(resS) == "number" then
+                baseScore = resS
+            end
+        end
+        if not gearMode or gearMode == "Balanced (Game Default)" then
+            return baseScore
+        end
+
+        local growth = (equipMod and equipMod.GROWTH) or 1.1497
+        local growthL = math.max(1e-6, math.log10(growth))
+        local dmgStages, speedStages, critChancePts, bonusCombat = 0, 0, 0, 0
+        local goldStages = 0
+
+        for _, line in ipairs(piece.lines or {}) do
+            local k = line.kind
+            local v = tonumber(line.value) or 0
+            if k == "dps" then
+                dmgStages = dmgStages + v
+            elseif k == "boss" then
+                dmgStages = dmgStages + v * 0.9
+            elseif k == "critDamage" then
+                dmgStages = dmgStages + math.max(0, v - (critLoss or 0)) * 0.95
+            elseif k == "speed" then
+                if v > 0 then
+                    speedStages = speedStages + (math.log10(1 + v) / growthL)
+                end
+            elseif k == "critChance" then
+                critChancePts = critChancePts + (v / 0.05) * 850
+            elseif k == "fury" or k == "rush" then
+                dmgStages = dmgStages + v * 0.25
+            elseif k == "ability" then
+                bonusCombat = bonusCombat + v * 200
+            elseif k == "reach" then
+                bonusCombat = bonusCombat + v * 150
+            elseif k == "gold" then
+                goldStages = goldStages + v
+            elseif k == "bossgold" then
+                -- Normal monsters pay 1x * enemies + Boss pays 10x (~67%-91% Boss share); global gold also applies to farm/offline
+                goldStages = goldStages + v * 0.8
+            end
+        end
+
+        local setKind = nil
+        if equipMod and equipMod.SETS and piece.set then
+            for _, s in ipairs(equipMod.SETS) do
+                if s.key == piece.set then
+                    setKind = s.kind
+                    break
+                end
+            end
+        end
+
+        if gearMode == "Best Damage" then
+            local setBonus = (setKind and DMG_KINDS[setKind]) and 15 or 0
+            return (dmgStages + speedStages) * 1000 + critChancePts + bonusCombat + setBonus + (tonumber(piece.tier) or 0) * 0.01
+        elseif gearMode == "Best Coins (Gold)" then
+            local setBonus = (setKind and GOLD_KINDS[setKind]) and 500 or 0
+            return goldStages * 1000 + setBonus + baseScore * 0.001 + (tonumber(piece.tier) or 0) * 0.01
+        elseif gearMode == "Damage + Coins Hybrid" then
+            local setBonus = (setKind and (DMG_KINDS[setKind] or GOLD_KINDS[setKind])) and 150 or 0
+            return (dmgStages + speedStages + goldStages) * 1000 + critChancePts * 0.5 + setBonus + (tonumber(piece.tier) or 0) * 0.01
+        end
+        return baseScore
+    end
+
+    local function buildSlotGroups(Equip)
+        local groups = {}
+        local fallback = {
+            { key = "helmet", takes = "helmet" },
+            { key = "waist", takes = "waist" },
+            { key = "body", takes = "body" },
+            { key = "ring", takes = "ring" },
+            { key = "pants", takes = "pants" },
+            { key = "ring2", takes = "ring" },
+            { key = "boots", takes = "boots" },
+            { key = "amulet", takes = "amulet" },
+        }
+        for _, def in ipairs((Equip and Equip.SLOTS) or fallback) do
+            groups[def.takes] = groups[def.takes] or {}
+            table.insert(groups[def.takes], def.key)
+        end
+        return groups
+    end
+
+    local function buildSimulatedGear(progData, Equip, critLoss, targetMode)
+        local bag = progData.gear and progData.gear.bag or {}
+        local simWorn = {}
+        local groups = buildSlotGroups(Equip)
+        for takes, slotKeys in pairs(groups) do
+            local cands = {}
+            for gid, pc in pairs(bag) do
+                if type(pc) == "table" and pc.slot == takes then
+                    table.insert(cands, { id = gid, sc = GearEngine.score(pc, Equip, critLoss, targetMode) })
+                end
+            end
+            table.sort(cands, function(a, b)
+                return a.sc > b.sc
+            end)
+            for idx, sk in ipairs(slotKeys) do
+                if cands[idx] then
+                    simWorn[sk] = cands[idx].id
+                end
+            end
+        end
+        local simTbl = { bag = bag, worn = simWorn }
+        if Equip and Equip.worn then
+            local okW, wornArr = pcall(Equip.worn, simTbl)
+            if okW and type(wornArr) == "table" then
+                return wornArr
+            end
+        end
+        local arr = {}
+        for _, gid in pairs(simWorn) do
+            if bag[gid] then
+                table.insert(arr, bag[gid])
+            end
+        end
+        return arr
+    end
+
+    function GearEngine.resolveMode(progData, Equip, critLoss, selectedMode)
+        if selectedMode ~= "Smart: Gold -> Damage (+5 Stages)" and selectedMode ~= "Smart: Hybrid -> Damage (+5 Stages)" then
+            STATE.lastSmartGearPhase = nil
+            return selectedMode
+        end
+        local farmMode = (selectedMode == "Smart: Hybrid -> Damage (+5 Stages)") and "Damage + Coins Hybrid" or "Best Coins (Gold)"
+        if STATE.activeMode ~= "Normal" then
+            STATE.lastSmartGearPhase = "Damage"
+            return "Best Damage"
+        end
+        if (os.clock() - (STATE.lastStageTime or os.clock())) >= 6 then
+            STATE.lastSmartGearPhase = "Damage"
+            return "Best Damage"
+        end
+        if not (SharedMod.Boosts and SharedMod.Boosts.teamDpsL and SharedMod.Stages and SharedMod.Stages.healthL) then
+            return farmMode
+        end
+
+        local okOk, canOneShot5 = pcall(function()
+            local b = {}
+            if GameMod.Roller and GameMod.Roller.boosts then
+                local okB, resB = pcall(GameMod.Roller.boosts)
+                if okB and type(resB) == "table" then
+                    b = table.clone(resB)
+                end
+            end
+            b.upgrades = b.upgrades or progData.upgrades or {}
+            b.team = b.team or getTeamSafe()
+            b.soulTree = b.soulTree or progData.soulTree or {}
+            b.running = b.running or progData.running or {}
+            b.trinkets = b.trinkets or progData.trinkets or {}
+            b.trinketLevels = b.trinketLevels or progData.trinketLevels
+            b.trinketTiers = b.trinketTiers or progData.trinketTiers
+            b.unit = b.unit or progData.unit or 0
+            b.best = progData.best or b.best or 1
+            b.stage = progData.stage or b.stage or 1
+            b.stuck = 0
+            b.gear = buildSimulatedGear(progData, Equip, critLoss, farmMode)
+
+            local bossDpsL = SharedMod.Boosts.teamDpsL(b, "boss", b.unit or 0)
+            local mobDpsL = SharedMod.Boosts.teamDpsL(b, "stage", b.unit or 0)
+            local breath = 0
+            if SharedMod.Boosts.lastBreath then
+                breath = math.clamp(tonumber(SharedMod.Boosts.lastBreath(b)) or 0, 0, 0.99)
+            end
+            local targetStage = math.max(1, math.floor(tonumber(progData.stage) or 1)) + 5
+            local breathAdj = math.log10(math.max(0.01, 1 - breath))
+            local reqBossL = SharedMod.Stages.healthL(targetStage, true) + breathAdj
+            local reqMobL = SharedMod.Stages.healthL(targetStage, false) + breathAdj
+            local margin = (STATE.lastSmartGearPhase == "Damage") and 0.06 or 0
+            return bossDpsL >= (reqBossL + margin) and mobDpsL >= (reqMobL + margin)
+        end)
+
+        if okOk and canOneShot5 then
+            STATE.lastSmartGearPhase = farmMode
+            return farmMode
+        end
+        STATE.lastSmartGearPhase = "Damage"
+        return "Best Damage"
+    end
+
+    function GearEngine.runEquipPass()
+        if STATE.isGearBusy or not STATE.running then
+            return false
+        end
+        if not (Options.AutoEquipBestGearToggle and Options.AutoEquipBestGearToggle.Value) then
+            return false
+        end
+        local prog = getProgressSafe()
+        local Equip = SharedMod.Equipment
+        if not (prog and prog.gear and prog.gear.bag and Equip) then
+            return false
+        end
+
+        STATE.isGearBusy = true
+        local equippedAny = false
+        pcall(function()
+            local critLoss = GearEngine.critLoss(prog)
+            local selMode = (Options.GearEquipModeSelect and Options.GearEquipModeSelect.Value) or "Balanced (Game Default)"
+            local gearMode = GearEngine.resolveMode(prog, Equip, critLoss, selMode)
+            local bag = prog.gear.bag or {}
+            local worn = prog.gear.worn or {}
+            local slotGroups = buildSlotGroups(Equip)
+
+            local parallelIds = {}
+            local ringIds = {}
+
+            for takes, slotKeys in pairs(slotGroups) do
+                local cands = {}
+                for gid, piece in pairs(bag) do
+                    if type(piece) == "table" and piece.slot == takes then
+                        table.insert(cands, { id = gid, score = GearEngine.score(piece, Equip, critLoss, gearMode) })
+                    end
+                end
+                table.sort(cands, function(a, b)
+                    return a.score > b.score
+                end)
+
+                local wornIds = {}
+                local hasEmpty = false
+                local weakestWornScore = math.huge
+                for _, sk in ipairs(slotKeys) do
+                    local wid = worn[sk]
+                    local wPiece = wid and bag[wid]
+                    if wid and wPiece then
+                        wornIds[wid] = true
+                        local ws = GearEngine.score(wPiece, Equip, critLoss, gearMode)
+                        if ws < weakestWornScore then
+                            weakestWornScore = ws
+                        end
+                    else
+                        hasEmpty = true
+                    end
+                end
+
+                for i = 1, math.min(#slotKeys, #cands) do
+                    local cand = cands[i]
+                    if not wornIds[cand.id] and (hasEmpty or cand.score > weakestWornScore + 1e-6) then
+                        if #slotKeys > 1 then
+                            table.insert(ringIds, cand.id)
+                        else
+                            table.insert(parallelIds, cand.id)
+                        end
+                    end
+                end
+            end
+
+            if #parallelIds > 0 or #ringIds > 0 then
+                local pending = #parallelIds + (#ringIds > 0 and 1 or 0)
+                for _, gid in ipairs(parallelIds) do
+                    task.spawn(function()
+                        restoreIdentity()
+                        local okEq, resEq = invokeRemote("Gear", "equip", gid)
+                        if okEq and resEq ~= false then
+                            equippedAny = true
+                        end
+                        pending = pending - 1
+                    end)
+                end
+                if #ringIds > 0 then
+                    task.spawn(function()
+                        restoreIdentity()
+                        for _, gid in ipairs(ringIds) do
+                            local okEq, resEq = invokeRemote("Gear", "equip", gid)
+                            if okEq and resEq ~= false then
+                                equippedAny = true
+                            end
+                        end
+                        pending = pending - 1
+                    end)
+                end
+                local deadline = os.clock() + 2.5
+                while pending > 0 and os.clock() < deadline and STATE.running do
+                    task.wait(0.02)
+                end
+            end
+        end)
+        STATE.isGearBusy = false
+        return equippedAny
+    end
+end
+
+STATE.triggerGearEquip = function()
+    GearEngine.runEquipPass()
+end
+
+-- Dedicated Fast Auto Equip Gear Loop (0.35s responsive swaps, no 3s stall)
+task.spawn(function()
+    restoreIdentity()
+    while STATE.running do
+        local didEquip = false
+        if Options.AutoEquipBestGearToggle and Options.AutoEquipBestGearToggle.Value then
+            didEquip = GearEngine.runEquipPass()
+        end
+        task.wait(didEquip and 0.08 or 0.35)
+    end
+end)
+
+-- Expeditions, Goblin Trader, Crates, Fuse, Forge & Rewards Loop
 task.spawn(function()
     restoreIdentity()
     local traderCache = nil
@@ -4727,173 +5074,11 @@ task.spawn(function()
                 end
             end
 
-            -- Equipment: Auto Equip Best / Auto Fuse x3 / Auto Scrap & Forge Trinkets
-            local function computeGearCritLoss(progData)
-                local b = nil
-                if GameMod.Roller and GameMod.Roller.boosts then
-                    local okB, resB = pcall(GameMod.Roller.boosts)
-                    if okB and type(resB) == "table" then
-                        b = resB
-                    end
-                end
-                local upg = (b and b.upgrades) or (progData and progData.upgrades) or {}
-                local tm = (b and b.team) or getTeamSafe()
-                local gr = (b and b.gear) or (progData and progData.gear)
-                if SharedMod.Boosts and SharedMod.Boosts.critLoss then
-                    local okCL, cl = pcall(SharedMod.Boosts.critLoss, upg, tm, gr)
-                    if okCL and type(cl) == "number" then
-                        return cl
-                    end
-                end
-                return 0
-            end
-
-            local function scoreGearByMode(piece, equipMod, critLoss, gearMode)
-                if type(piece) ~= "table" then
-                    return -1
-                end
-                local baseScore = 0
-                if equipMod and equipMod.score then
-                    local okS, resS = pcall(equipMod.score, piece, critLoss)
-                    if okS and type(resS) == "number" then
-                        baseScore = resS
-                    end
-                end
-                if not gearMode or gearMode == "Balanced (Game Default)" then
-                    return baseScore
-                end
-
-                local DMG_KINDS = {
-                    dps = true, boss = true, critDamage = true, critChance = true,
-                    speed = true, fury = true, ability = true, rush = true, reach = true,
-                }
-                local GOLD_KINDS = { gold = true, bossgold = true }
-
-                local dmgStages, dmgShare = 0, 0
-                local goldStages = 0
-                local kindsTbl = equipMod and equipMod.KINDS
-                for _, line in ipairs(piece.lines or {}) do
-                    local k = line.kind
-                    local v = tonumber(line.value) or 0
-                    if k == "dps" or k == "boss" then
-                        dmgStages = dmgStages + v
-                    elseif k == "critDamage" then
-                        dmgStages = dmgStages + math.max(0, v - (critLoss or 0))
-                    elseif k == "fury" or k == "rush" then
-                        dmgStages = dmgStages + v * 0.25
-                    elseif DMG_KINDS[k] then
-                        local kDef = kindsTbl and kindsTbl[k]
-                        local maxV = (kDef and kDef.most and kDef.most[#kDef.most]) or 1
-                        dmgShare = dmgShare + (v / math.max(1e-6, maxV))
-                    elseif k == "gold" then
-                        goldStages = goldStages + v
-                    elseif k == "bossgold" then
-                        goldStages = goldStages + v * 0.65
-                    end
-                end
-
-                local setKind = nil
-                if equipMod and equipMod.SETS and piece.set then
-                    for _, s in ipairs(equipMod.SETS) do
-                        if s.key == piece.set then
-                            setKind = s.kind
-                            break
-                        end
-                    end
-                end
-
-                if gearMode == "Best Damage" then
-                    local setBonus = (setKind and DMG_KINDS[setKind]) and 15 or 0
-                    return dmgStages * 1000 + dmgShare * 400 + setBonus + (tonumber(piece.tier) or 0) * 0.01
-                elseif gearMode == "Best Coins (Gold)" then
-                    local setBonus = (setKind and GOLD_KINDS[setKind]) and 500 or 0
-                    return goldStages * 1000 + setBonus + baseScore * 0.001 + (tonumber(piece.tier) or 0) * 0.01
-                elseif gearMode == "Damage + Coins Hybrid" then
-                    local setBonus = (setKind and (DMG_KINDS[setKind] or GOLD_KINDS[setKind])) and 150 or 0
-                    return (dmgStages + goldStages) * 1000 + dmgShare * 250 + setBonus + (tonumber(piece.tier) or 0) * 0.01
-                end
-                return baseScore
-            end
-
-            if (Options.AutoEquipBestGearToggle and Options.AutoEquipBestGearToggle.Value) and prog.gear and prog.gear.bag and SharedMod.Equipment and not STATE.isGearBusy then
-                STATE.isGearBusy = true
-                local Equip = SharedMod.Equipment
-                local critLoss = computeGearCritLoss(prog)
-                local gearMode = (Options.GearEquipModeSelect and Options.GearEquipModeSelect.Value) or "Balanced (Game Default)"
-                local slotGroups = {}
-                for _, def in ipairs(Equip.SLOTS or {
-                    { key = "helmet", takes = "helmet" },
-                    { key = "waist", takes = "waist" },
-                    { key = "body", takes = "body" },
-                    { key = "ring", takes = "ring" },
-                    { key = "pants", takes = "pants" },
-                    { key = "ring2", takes = "ring" },
-                    { key = "boots", takes = "boots" },
-                    { key = "amulet", takes = "amulet" },
-                }) do
-                    slotGroups[def.takes] = slotGroups[def.takes] or {}
-                    table.insert(slotGroups[def.takes], def.key)
-                end
-
-                local equippedAny = false
-                for takes, slotKeys in pairs(slotGroups) do
-                    local triedIds = {}
-                    for _ = 1, #slotKeys do
-                        local bag = prog.gear and prog.gear.bag or {}
-                        local worn = prog.gear and prog.gear.worn or {}
-                        local wornIds = {}
-                        local hasEmpty = false
-                        local weakestWornScore = math.huge
-                        for _, sk in ipairs(slotKeys) do
-                            local wid = worn[sk]
-                            local wPiece = wid and bag[wid]
-                            if wid and wPiece then
-                                wornIds[wid] = true
-                                local ws = scoreGearByMode(wPiece, Equip, critLoss, gearMode)
-                                if ws < weakestWornScore then
-                                    weakestWornScore = ws
-                                end
-                            else
-                                hasEmpty = true
-                            end
-                        end
-
-                        local bestId, bestScore = nil, -math.huge
-                        for gid, piece in pairs(bag) do
-                            if type(piece) == "table" and piece.slot == takes and not wornIds[gid] and not triedIds[gid] then
-                                local sc = scoreGearByMode(piece, Equip, critLoss, gearMode)
-                                if sc > bestScore then
-                                    bestId = gid
-                                    bestScore = sc
-                                end
-                            end
-                        end
-
-                        if bestId and (hasEmpty or bestScore > weakestWornScore + 1e-6) then
-                            triedIds[bestId] = true
-                            local okEq, resEq = invokeRemote("Gear", "equip", bestId)
-                            if okEq and resEq ~= false then
-                                equippedAny = true
-                                task.wait(0.2)
-                                prog = getProgressSafe() or prog
-                            else
-                                break
-                            end
-                        else
-                            break
-                        end
-                    end
-                end
-                if equippedAny then
-                    prog = getProgressSafe() or prog
-                end
-                STATE.isGearBusy = false
-            end
-
+            -- Equipment Auto Fuse x3 / Auto Scrap & Forge Trinkets
             if (Options.AutoFuseGearToggle and Options.AutoFuseGearToggle.Value) and prog.gear and prog.gear.bag and not STATE.isGearBusy then
                 STATE.isGearBusy = true
                 local Equip = SharedMod.Equipment
-                local critLoss = computeGearCritLoss(prog)
+                local critLoss = GearEngine.critLoss(prog)
                 local maxTier = (Equip and Equip.TIERS) or 20
                 local wornIds = {}
                 if prog.gear.worn then
@@ -4911,13 +5096,10 @@ task.spawn(function()
                         end
                         local tier = tonumber(piece.tier) or 1
                         if not isWorn and tier < maxTier then
-                            local sc = 0
-                            if Equip and Equip.score then
-                                local okS, resS = pcall(Equip.score, piece, critLoss)
-                                if okS and type(resS) == "number" then
-                                    sc = resS
-                                end
-                            end
+                            local sc = math.max(
+                                GearEngine.score(piece, Equip, critLoss, "Balanced (Game Default)"),
+                                GearEngine.score(piece, Equip, critLoss, "Best Coins (Gold)")
+                            )
                             buckets[tier] = buckets[tier] or {}
                             table.insert(buckets[tier], { id = gid, rarity = piece.rarity or 1, score = sc })
                         end
@@ -5251,7 +5433,14 @@ restoreDynamicDropdown("SellCutoffModeSelect", { "Manual Input", "Auto: Stronges
 restoreDynamicDropdown("AutoSellMaxRarity", AUTO_SELL_RARITY_VALUES, savedDynamicValues)
 restoreDynamicDropdown("RerollTargetHeroSelect", InitialHeroOpts, savedDynamicValues, { ["Entire Equipped Team"] = "All Equipped Heroes" })
 restoreDynamicDropdown("AutoPrestigeMode", { "Off", "At Target Stage", "When Stuck", "Stage or Stuck", "10x Event Only (Target Stage)" }, savedDynamicValues, { ["When Stuck (No Progress)"] = "When Stuck" })
-restoreDynamicDropdown("GearEquipModeSelect", { "Balanced (Game Default)", "Best Damage", "Best Coins (Gold)", "Damage + Coins Hybrid" }, savedDynamicValues)
+restoreDynamicDropdown("GearEquipModeSelect", {
+    "Balanced (Game Default)",
+    "Best Damage",
+    "Best Coins (Gold)",
+    "Damage + Coins Hybrid",
+    "Smart: Gold -> Damage (+5 Stages)",
+    "Smart: Hybrid -> Damage (+5 Stages)",
+}, savedDynamicValues)
 restoreDynamicDropdown("ForgeModeSelect", { "100% Safe", "Spend Any Shards" }, savedDynamicValues)
 restoreDynamicDropdown("ForgeScopeSelect", { "Equipped Only", "Equipped First (Then Bag)", "Cheapest Owned" }, savedDynamicValues)
 restoreDynamicDropdown("StoneAutoSlotMode", { "None (Free Run)", "Best Rarity", "Highest Tier", "Highest Share %" }, savedDynamicValues, { ["Best Rarity Stone"] = "Best Rarity", ["Highest Tier Stone"] = "Highest Tier", ["Highest Share% Stone"] = "Highest Share %" })
